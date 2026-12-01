@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { generateBingoTropes } from '../lib/bingoTropes';
-import type { BingoBoard, BingoCategory, BingoGame, BingoMode } from '../lib/types';
+import { formatUserFriendlyError, isRealWinnerNickname, resolveBingoWinnerNickname } from '../lib/roomUi';
+import type { BingoBoard, BingoCategory, BingoGame, BingoMode, PlayerScore } from '../lib/types';
 import { createGamesStore } from '../services/gamesStore';
 import type { Session } from './useRoomSession';
 
@@ -52,8 +53,9 @@ export function useBingo(
 
   const marks = useMemo(() => board?.marks ?? [12], [board?.marks]);
   const detection = useMemo(() => checkBingoLines(marks), [marks]);
+  const busyOpRef = useRef(false);
 
-  const loadCurrentGame = useCallback(async () => {
+  const loadCurrentGame = useCallback(async (knownWinnerNick?: string) => {
     try {
       const activeGame = await store.getBingoGame(roomId);
       if (!activeGame) {
@@ -61,23 +63,52 @@ export function useBingo(
         setBoard(null);
         return;
       }
-      setGame(activeGame);
+
+      let resolvedWinnerNick = isRealWinnerNickname(activeGame.winnerNickname)
+        ? activeGame.winnerNickname!.trim()
+        : isRealWinnerNickname(knownWinnerNick)
+        ? knownWinnerNick!.trim()
+        : undefined;
+      if (activeGame.status === 'completed' && activeGame.winnerId && !resolvedWinnerNick) {
+        let leaderboard: PlayerScore[] = [];
+        try {
+          leaderboard = await store.getLeaderboard(roomId);
+        } catch {
+          leaderboard = [];
+        }
+        const fromBoardOrSelf = resolveBingoWinnerNickname({
+          winnerId: activeGame.winnerId,
+          winnerNickname: undefined,
+          currentUserId: userId,
+          currentUserNickname: nickname,
+          leaderboard
+        });
+        if (isRealWinnerNickname(fromBoardOrSelf)) {
+          resolvedWinnerNick = fromBoardOrSelf;
+        }
+      }
+
+      setGame(
+        resolvedWinnerNick
+          ? { ...activeGame, winnerNickname: resolvedWinnerNick }
+          : { ...activeGame, winnerNickname: isRealWinnerNickname(activeGame.winnerNickname) ? activeGame.winnerNickname : undefined }
+      );
 
       // In co-op, load null user_id; in competitive, load board for this user
       const targetUser = activeGame.mode === 'cooperative' ? null : userId;
       let activeBoard = await store.getBingoBoard(activeGame.id, targetUser);
 
-      // In competitive mode, if participant hasn't generated a board yet, join/generate one
-      if (!activeBoard && activeGame.mode === 'competitive') {
+      // Only join/generate a new competitive board when the game is strictly active
+      if (!activeBoard && activeGame.mode === 'competitive' && activeGame.status === 'active') {
         const playerTropes = generateBingoTropes(activeGame.category, `${activeGame.seed}-${userId}`);
         activeBoard = await store.joinBingoBoard(activeGame.id, roomId, userId, playerTropes);
       }
       setBoard(activeBoard);
       setError('');
     } catch (e) {
-      setError((e as Error).message);
+      setError(formatUserFriendlyError(e, 'Unable to load Bingo game.'));
     }
-  }, [store, roomId, userId]);
+  }, [store, roomId, userId, nickname]);
 
   // Initial load & transport event listeners
   useEffect(() => {
@@ -109,7 +140,7 @@ export function useBingo(
       } else if (op === 'win') {
         setCelebrating(true);
         setTimeout(() => setCelebrating(false), 5000);
-        void loadCurrentGame();
+        void loadCurrentGame(typeof payload.winnerNickname === 'string' ? payload.winnerNickname : undefined);
       }
     });
 
@@ -118,7 +149,12 @@ export function useBingo(
 
   const startNewGame = useCallback(
     async (mode: BingoMode = 'cooperative', category: BingoCategory = 'all') => {
-      if (!session) return;
+      if (!session || busyOpRef.current) return false;
+      if (!isHost) {
+        setError('Only the room host can start a Bingo game.');
+        return false;
+      }
+      busyOpRef.current = true;
       try {
         setError('');
         const seed = Date.now().toString(36);
@@ -128,21 +164,26 @@ export function useBingo(
         setGame(newGame);
         setBoard(newBoard);
         session.transport.send('bingo', { op: 'new_game', gameId: newGame.id, mode, category, seed });
+        return true;
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not start Bingo game.'));
+        return false;
+      } finally {
+        busyOpRef.current = false;
       }
     },
-    [session, store, roomId]
+    [session, store, roomId, userId, isHost]
   );
 
   const toggleSquare = useCallback(
     async (index: number) => {
       const curBoard = boardRef.current;
       const curGame = gameRef.current;
-      if (!session || !curBoard || !curGame || curGame.status !== 'active') return;
+      if (!session || !curBoard || !curGame || curGame.status !== 'active' || busyOpRef.current) return;
       if (index === 12) return; // Free space is permanently marked
 
       const isMarked = curBoard.marks.includes(index);
+      busyOpRef.current = true;
       try {
         setError('');
         let updatedMarks: number[];
@@ -159,14 +200,26 @@ export function useBingo(
           const check = checkBingoLines(updatedMarks);
           if (check.hasBingo && curGame.status === 'active') {
             const wonGame = await store.claimBingoWin(curGame.id, curBoard.id, userId, nickname);
-            setGame(wonGame);
+            const cleanWinner = isRealWinnerNickname(wonGame.winnerNickname)
+              ? wonGame.winnerNickname
+              : isRealWinnerNickname(nickname)
+              ? nickname.trim()
+              : undefined;
+            setGame({ ...wonGame, winnerNickname: cleanWinner });
             setCelebrating(true);
             setTimeout(() => setCelebrating(false), 6000);
-            session.transport.send('bingo', { op: 'win', gameId: curGame.id, winnerId: userId, winnerNickname: nickname });
+            session.transport.send('bingo', {
+              op: 'win',
+              gameId: curGame.id,
+              winnerId: userId,
+              ...(cleanWinner ? { winnerNickname: cleanWinner } : {})
+            });
           }
         }
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not update Bingo square.'));
+      } finally {
+        busyOpRef.current = false;
       }
     },
     [session, store, userId, nickname]
@@ -174,14 +227,18 @@ export function useBingo(
 
   const resetGame = useCallback(async () => {
     const curGame = gameRef.current;
-    if (!session || !curGame || !isHost) return;
+    if (!session || !curGame || !isHost || busyOpRef.current) return;
+    busyOpRef.current = true;
     try {
+      setError('');
       await store.resetBingoGame(curGame.id, roomId);
       setGame(null);
       setBoard(null);
       session.transport.send('bingo', { op: 'reset', gameId: curGame.id });
     } catch (e) {
-      setError((e as Error).message);
+      setError(formatUserFriendlyError(e, 'Could not reset Bingo game.'));
+    } finally {
+      busyOpRef.current = false;
     }
   }, [session, store, roomId, isHost]);
 

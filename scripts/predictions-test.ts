@@ -163,5 +163,106 @@ check('Winner 1 awarded 20 points', winner1?.score === 20 && winner1?.prediction
 check('Winner 2 awarded 20 points', winner2?.score === 20 && winner2?.predictionsWon === 1);
 check('Incorrect voter awarded 0 points', loser3 === undefined || loser3.score === 0);
 
+// 8. Text Prediction Exact-Match Resolution & Spoiler Flag
+console.log('\n8. Testing Text Prediction Exact-Match Resolution & Spoiler Flag');
+const textPred = await store.createPrediction(
+  roomId,
+  'Who catches the falling blade?',
+  'text',
+  [],
+  null,
+  null,
+  true,
+  20
+);
+check('Spoiler text prediction preserves kind=text and isSpoiler=true', textPred.kind === 'text' && textPred.isSpoiler === true);
+await store.submitAnswer(textPred.id, roomId, 'user-1', 'Tanjiro', '🌸|#f4a6c0', 'Shinobu');
+await store.submitAnswer(textPred.id, roomId, 'user-2', 'Zenitsu', '⚡|#f4a6c0', 'shinobu');
+await store.submitAnswer(textPred.id, roomId, 'user-3', 'Inosuke', '🐗|#f4a6c0', '  Shinobu  ');
+await store.lockPrediction(textPred.id);
+await store.revealPrediction(textPred.id);
+const resolvedTextPred = await store.resolvePrediction(textPred.id, 'Shinobu');
+check('Text prediction records winningOption correctly', resolvedTextPred.winningOption === 'Shinobu');
+
+const boardAfterText = await store.getLeaderboard(roomId);
+const textWinnerExact = boardAfterText.find((s) => s.userId === 'user-1');
+const textWinnerLowercase = boardAfterText.find((s) => s.userId === 'user-2');
+const textWinnerTrimmed = boardAfterText.find((s) => s.userId === 'user-3');
+check(
+  'Exact case-sensitive match (plus whitespace trim) awards points only to exact answers',
+  textWinnerExact?.score === 40 &&
+    textWinnerExact?.predictionsWon === 2 &&
+    textWinnerLowercase?.score === 20 &&
+    textWinnerLowercase?.predictionsWon === 1 &&
+    textWinnerTrimmed?.score === 20 &&
+    textWinnerTrimmed?.predictionsWon === 1
+);
+
+// Check whitespace-trimmed distinct capitalization round (Naruto vs naruto)
+const narutoPred = await store.createPrediction(roomId, 'Who enters Sage Mode first?', 'text', [], null, null, false, 15);
+await store.submitAnswer(narutoPred.id, roomId, 'user-1', 'Tanjiro', '🌸|#f4a6c0', '  Naruto  ');
+await store.submitAnswer(narutoPred.id, roomId, 'user-2', 'Zenitsu', '⚡|#f4a6c0', 'naruto');
+await store.lockPrediction(narutoPred.id);
+await store.revealPrediction(narutoPred.id);
+await store.resolvePrediction(narutoPred.id, 'Naruto');
+const boardAfterNaruto = await store.getLeaderboard(roomId);
+const narutoTrimMatch = boardAfterNaruto.find((s) => s.userId === 'user-1');
+const narutoCaseMiss = boardAfterNaruto.find((s) => s.userId === 'user-2');
+check(
+  'Leading/trailing whitespace matches Naruto while lowercase naruto stays unrewarded',
+  narutoTrimMatch?.score === 55 &&
+    narutoTrimMatch?.predictionsWon === 3 &&
+    narutoCaseMiss?.score === 20 &&
+    narutoCaseMiss?.predictionsWon === 1
+);
+
+// 9. Local Choice Prediction Case Sensitivity & Trimming Parity
+console.log('\n9. Testing Choice Prediction Case-Sensitive Parity');
+const strictSinglePred = await store.createPrediction(
+  roomId,
+  'Strict casing validation',
+  'choice',
+  [
+    { id: 's-yes', text: 'Yes' },
+    { id: 's-no', text: 'No' }
+  ],
+  null,
+  null,
+  false,
+  10
+);
+let caseSubmitRejected = false;
+try {
+  await store.submitAnswer(strictSinglePred.id, roomId, 'u-bad', 'Bad', '🦊|#f4a6c0', 'yes');
+} catch {
+  caseSubmitRejected = true;
+}
+check('Choice submission rejects case-mismatched option text (yes vs Yes)', caseSubmitRejected);
+
+await store.submitAnswer(strictSinglePred.id, roomId, 'u-exact', 'Exact', '🌸|#f4a6c0', 'Yes');
+await store.submitAnswer(strictSinglePred.id, roomId, 'u-trim', 'Trim', '⚡|#f4a6c0', '  Yes  ');
+await store.submitAnswer(strictSinglePred.id, roomId, 'u-id', 'ById', '🍙|#f4a6c0', 's-yes');
+await store.submitAnswer(strictSinglePred.id, roomId, 'u-no', 'Nope', '🐗|#f4a6c0', 'No');
+await store.lockPrediction(strictSinglePred.id);
+await store.revealPrediction(strictSinglePred.id);
+
+let caseResolveRejected = false;
+try {
+  await store.resolvePrediction(strictSinglePred.id, 'yes');
+} catch {
+  caseResolveRejected = true;
+}
+check('Choice resolvePrediction rejects case-mismatched winningOption (yes vs Yes)', caseResolveRejected);
+
+await store.resolvePrediction(strictSinglePred.id, 'Yes');
+const choiceBoard = await store.getLeaderboard(roomId);
+check(
+  'Choice prediction awards exact/trimmed/id matches and skips losing option',
+  choiceBoard.find((s) => s.userId === 'u-exact')?.score === 10 &&
+    choiceBoard.find((s) => s.userId === 'u-trim')?.score === 10 &&
+    choiceBoard.find((s) => s.userId === 'u-id')?.score === 10 &&
+    choiceBoard.find((s) => s.userId === 'u-no') === undefined
+);
+
 console.log(failed ? `\n${failed} Prediction test(s) FAILED` : '\nAll Episode Predictions tests PASSED!');
 process.exit(failed ? 1 : 0);

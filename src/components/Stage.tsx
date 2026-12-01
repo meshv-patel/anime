@@ -125,6 +125,10 @@ interface Props {
   countdown: number | null;
   theater: boolean;
   onPickLocal(f: File): void;
+  voiceAudioBlocked?: boolean;
+  onRetryVoiceAudio?: () => void;
+  screenError?: string;
+  onDismissScreenError?: () => void;
 }
 
 export function Stage(p: Props) {
@@ -364,6 +368,43 @@ export function Stage(p: Props) {
       <FxLayer fx={p.fx} />
       <ToastLayer toasts={p.toasts} unread={p.unread} />
       <CountdownOverlay n={p.countdown} />
+
+      {/* Fullscreen Top-Layer Recovery UI (voice autoplay & screen-share errors) */}
+      {p.isFs && p.screenError && (
+        <div className="pointer-events-none absolute inset-x-4 top-14 z-40 pt-[env(safe-area-inset-top,0px)] px-[env(safe-area-inset-left,0px)] sm:inset-x-auto sm:left-1/2 sm:w-full sm:max-w-lg sm:-translate-x-1/2">
+          <div
+            role="alert"
+            data-stage-screen-error="true"
+            className="pointer-events-auto flex items-center justify-between gap-3 rounded-2xl border border-sakura-400/35 bg-ink-950/95 px-4 py-2.5 text-sm text-sakura-200 shadow-2xl backdrop-blur-md"
+          >
+            <span>{p.screenError}</span>
+            {p.onDismissScreenError && (
+              <button
+                type="button"
+                onClick={p.onDismissScreenError}
+                className="shrink-0 text-xs font-bold text-paper/80 hover:text-paper"
+                aria-label="Dismiss screen share error"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {p.isFs && p.voiceAudioBlocked && p.onRetryVoiceAudio && (
+        <div className="absolute bottom-24 right-4 z-40 pb-[env(safe-area-inset-bottom,0px)] pr-[env(safe-area-inset-right,0px)]">
+          <button
+            type="button"
+            onClick={p.onRetryVoiceAudio}
+            data-voice-recovery="stage"
+            className="btn-lantern flex items-center gap-2 px-4 py-2 text-xs font-extrabold shadow-xl"
+          >
+            <Volume2 size={15} />
+            <span>Tap to enable voice audio</span>
+          </button>
+        </div>
+      )}
 
       {/* Control Bar */}
       <ControlBar

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Trash2, X, Sparkles, Heart, Compass, MessageCircle, AlertCircle, Check, RotateCw } from 'lucide-react';
-import type { EmaPlaque, EmaTheme, EmaCategory, EmaDiagnostics } from '../lib/types';
+import { formatUserFriendlyError } from '../lib/roomUi';
+import type { EmaPlaque, EmaTheme, EmaCategory } from '../lib/types';
 
 interface EmaPanelProps {
   items: EmaPlaque[];
@@ -8,11 +9,36 @@ interface EmaPanelProps {
   authorNickname: string;
   isDemo: boolean;
   error?: string;
-  roomId?: string;
-  diagnostics?: EmaDiagnostics | null;
   onReload?: () => Promise<void> | void;
   onAdd(ema: { message: string; authorNickname: string; theme: EmaTheme; category: EmaCategory }): Promise<void>;
   onRemove(id: string): Promise<void>;
+}
+
+/**
+ * Execute manual Ema list refresh, clearing any prior local mutation error when refresh begins
+ * and recording a formatted error only if the refresh itself fails.
+ */
+export async function executeEmaManualRefresh({
+  onReload,
+  refreshing,
+  setError,
+  setRefreshing
+}: {
+  onReload?: () => Promise<void> | void;
+  refreshing: boolean;
+  setError: (msg: string) => void;
+  setRefreshing: (busy: boolean) => void;
+}): Promise<void> {
+  if (!onReload || refreshing) return;
+  setError('');
+  setRefreshing(true);
+  try {
+    await onReload();
+  } catch (err) {
+    setError(formatUserFriendlyError(err, 'Could not refresh wishes right now.'));
+  } finally {
+    setRefreshing(false);
+  }
 }
 
 const THEMES: Record<
@@ -70,8 +96,6 @@ export function EmaPanel({
   authorNickname,
   isDemo,
   error: propError,
-  roomId,
-  diagnostics,
   onReload,
   onAdd,
   onRemove
@@ -87,17 +111,10 @@ export function EmaPanel({
 
   const trimmed = message.trim();
   const isValid = trimmed.length >= 1 && trimmed.length <= 280;
-  const activeError = error || propError;
+  const activeError = error ? formatUserFriendlyError(error) : propError ? formatUserFriendlyError(propError) : '';
 
-  const handleManualRefresh = async () => {
-    if (!onReload || refreshing) return;
-    setRefreshing(true);
-    try {
-      await onReload();
-    } finally {
-      setRefreshing(false);
-    }
-  };
+  const handleManualRefresh = () =>
+    executeEmaManualRefresh({ onReload, refreshing, setError, setRefreshing });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,7 +135,7 @@ export function EmaPanel({
       setSuccess('Your wish plaque has been hung!');
       setTimeout(() => setSuccess(''), 4000);
     } catch (err: any) {
-      setError(err?.message || 'Failed to hang wish plaque. Please check your connection.');
+      setError(formatUserFriendlyError(err, 'Failed to hang wish plaque. Please check your connection.'));
     } finally {
       setBusy(false);
     }
@@ -126,10 +143,14 @@ export function EmaPanel({
 
   const handleDelete = async (id: string) => {
     if (busy) return;
+    setBusy(true);
+    setError('');
     try {
       await onRemove(id);
     } catch (err: any) {
-      setError(err?.message || 'Failed to remove wish');
+      setError(formatUserFriendlyError(err, 'Failed to remove wish.'));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -345,7 +366,7 @@ export function EmaPanel({
                 <button
                   onClick={handleManualRefresh}
                   className="btn-ghost flex items-center gap-1.5 !px-3 !py-2 text-xs"
-                  title="Check database for newly added wishes"
+                  title="Check for newly added wishes"
                   disabled={refreshing}
                 >
                   <RotateCw size={13} className={refreshing ? 'animate-spin' : ''} />
@@ -353,64 +374,6 @@ export function EmaPanel({
                 </button>
               )}
             </div>
-
-            {/* In-depth Diagnostics Banner for the empty state */}
-            {diagnostics && (
-              <div className="mt-6 w-full max-w-sm rounded-xl border border-white/10 bg-white/5 p-3 text-left font-mono text-[11px] text-paper/70">
-                <div className="mb-1 flex items-center justify-between border-b border-white/10 pb-1">
-                  <span className="font-bold text-lantern-300">Database Diagnostics</span>
-                  <span className="text-[10px] text-paper/40">
-                    {diagnostics.lastFetchedAt ? new Date(diagnostics.lastFetchedAt).toLocaleTimeString() : 'Not fetched'}
-                  </span>
-                </div>
-                <div className="space-y-1 pt-1">
-                  <div className="flex justify-between">
-                    <span className="text-paper/50">Room ID (Client):</span>
-                    <span className="truncate max-w-[150px] text-paper font-semibold" title={roomId || diagnostics.currentRoomId}>
-                      {roomId || diagnostics.currentRoomId}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-paper/50">Queried Room ID:</span>
-                    <span className="truncate max-w-[150px] text-paper font-semibold" title={diagnostics.storeRoomId}>
-                      {diagnostics.storeRoomId}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-paper/50">Rows Returned:</span>
-                    <span className={`font-bold ${diagnostics.rowsReturned > 0 ? 'text-emerald-400' : 'text-paper'}`}>
-                      {diagnostics.rowsReturned}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-paper/50">React State Count:</span>
-                    <span className="text-paper font-semibold">{items.length}</span>
-                  </div>
-                  {diagnostics.queryError && (
-                    <div className="mt-1 text-rose-300">
-                      Query Error: {diagnostics.queryError}
-                    </div>
-                  )}
-                  {diagnostics.otherRoomCards && diagnostics.otherRoomCards.length > 0 && (
-                    <div className="mt-2 rounded bg-amber-500/10 border border-amber-500/20 p-2 text-amber-200">
-                      <p className="font-sans font-bold text-[10px] text-amber-300">
-                        Notice: Found {diagnostics.otherRoomCards.length} wish{diagnostics.otherRoomCards.length > 1 ? 'es' : ''} in database under other room IDs:
-                      </p>
-                      <ul className="mt-1 list-disc list-inside space-y-0.5 text-[10px]">
-                        {diagnostics.otherRoomCards.map((c) => (
-                          <li key={c.id} className="truncate" title={`Room: ${c.roomId}`}>
-                            Room <span className="font-bold">{c.roomId}</span> ({c.nickname}: "{c.message}")
-                          </li>
-                        ))}
-                      </ul>
-                      <p className="mt-1 font-sans text-[10px] text-amber-300/80">
-                        Wishes are private to the room they were created in.
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
           </div>
         ) : (
           items.map((item) => {

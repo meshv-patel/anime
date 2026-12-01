@@ -150,10 +150,11 @@ check('useRoomStore rethrows errors instead of swallowing them', useRoomStoreFil
 console.log('\n7. Testing Room Navigation & Component Integration');
 const roomPageFile = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/RoomPage.tsx'), 'utf-8');
 check('RoomPage imports EmaPanel', roomPageFile.includes("import { EmaPanel } from '../components/EmaPanel'"));
-check('RoomPage Tab union includes "ema"', roomPageFile.includes("'chat' | 'list' | 'moments' | 'ema' | 'games' | 'room'"));
+const roomUiFile = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/roomUi.ts'), 'utf-8');
+check('RoomPage Tab union includes "ema" via RoomTab', roomPageFile.includes('type Tab = RoomTab') && roomUiFile.includes("'chat' | 'list' | 'moments' | 'ema' | 'games' | 'room'"));
 check('RoomPage tabs array has clean English tab entry "Wishes (Ema)"', roomPageFile.includes("['ema', 'Wishes (Ema)'"));
 check('RoomPage mounts EmaPanel conditionally for tab === "ema"', roomPageFile.includes("{tab === 'ema' && <EmaPanel"));
-check('RoomPage passes error state to EmaPanel', roomPageFile.includes("error={store.error}"));
+check('RoomPage passes isolated emaError state to EmaPanel', roomPageFile.includes('error={store.emaError}'));
 
 // 8. SQL Schema & Migration Verification
 console.log('\n8. Testing SQL Migration & RLS Security Policies');
@@ -203,8 +204,8 @@ check('Diagnostics includes rowsReturned count', typeof storeDiagnostics?.rowsRe
 check('useRoomStore uses Promise.allSettled for isolated error resilience', useRoomStoreFile.includes('Promise.allSettled'));
 check('useRoomStore provides emaDiagnostics state', useRoomStoreFile.includes('emaDiagnostics'));
 check('RoomPage reloads on switching to ema tab', roomPageFile.includes("if (tab === 'ema')") && roomPageFile.includes('store.reload()'));
-check('RoomPage passes diagnostics to EmaPanel', roomPageFile.includes('diagnostics={store.emaDiagnostics}'));
-check('EmaPanel includes Database Diagnostics in empty state', emaPanelFile.includes('Database Diagnostics'));
+check('RoomPage keeps developer diagnostics inside handleGetDiagnostics (for DiagnosticsOverlay)', roomPageFile.includes('...store.emaDiagnostics'));
+check('EmaPanel omits developer Database Diagnostics from normal user empty state', !emaPanelFile.includes('Database Diagnostics'));
 check('EmaPanel includes Refresh button', emaPanelFile.includes('Refresh Board'));
 
 console.log(`\n--- EMA WISH BOARD TEST SUITE SUMMARY: ${failed === 0 ? 'ALL PASSED' : failed + ' FAILED'} ---`);

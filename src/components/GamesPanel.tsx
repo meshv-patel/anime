@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Award, Dices, Trophy } from 'lucide-react';
+import { Dices, Trophy } from 'lucide-react';
+import type { Peer } from '../lib/types';
 import type { Session } from '../hooks/useRoomSession';
 import { BingoPanel } from './BingoPanel';
 import { PredictionPanel } from './PredictionPanel';
@@ -11,6 +12,7 @@ interface GamesPanelProps {
   nickname: string;
   avatar: string;
   isHost: boolean;
+  peers?: Peer[];
 }
 
 export function GamesPanel(props: GamesPanelProps) {
@@ -50,6 +52,7 @@ export function GamesPanel(props: GamesPanelProps) {
             userId={props.userId}
             nickname={props.nickname}
             isHost={props.isHost}
+            peers={props.peers}
           />
         ) : (
           <PredictionPanel

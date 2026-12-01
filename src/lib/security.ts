@@ -296,16 +296,42 @@ class HostKeyStore {
     return null;
   }
 
-  async clearKey(roomId: string): Promise<void> {
-    this.memKeys.delete(roomId);
-    if (typeof indexedDB !== 'undefined') {
-      try {
-        const db = await this.openDb();
-        const tx = db.transaction('keys', 'readwrite');
-        tx.objectStore('keys').delete(roomId);
-        await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
-      } catch { /* ignore */ }
+  async clearKey(roomId: string, expectedPublicKeyStr?: string): Promise<boolean> {
+    const expected = expectedPublicKeyStr?.trim();
+    if (!expected) {
+      console.warn('[security] Skipping HostKeyStore.clearKey because expected public key is unavailable', { roomId });
+      return false;
     }
+
+    let cleared = false;
+    const current = this.memKeys.get(roomId);
+    if (current) {
+      if (current.publicKeyStr === expected) {
+        this.memKeys.delete(roomId);
+        cleared = true;
+      } else {
+        return false; // Preserve newer host's signing key in memory
+      }
+    }
+
+    if (typeof indexedDB !== 'undefined') {
+      const db = await this.openDb();
+      const tx = db.transaction('keys', 'readwrite');
+      const store = tx.objectStore('keys');
+      const req = store.get(roomId);
+      const existing = await new Promise<any>((res, rej) => {
+        req.onsuccess = () => res(req.result);
+        req.onerror = () => rej(req.error);
+      });
+      if (existing?.publicKeyStr === expected) {
+        store.delete(roomId);
+        await new Promise<void>((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+        cleared = true;
+      } else {
+        await new Promise<void>((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+      }
+    }
+    return cleared;
   }
 
   clearAll(): void {

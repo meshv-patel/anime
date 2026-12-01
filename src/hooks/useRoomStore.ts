@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { formatUserFriendlyError } from '../lib/roomUi';
 import type { Moment, WatchItem, EmaPlaque, EmaTheme, EmaCategory, EmaDiagnostics } from '../lib/types';
 import { createStore } from '../services/roomStore';
 import type { Session } from './useRoomSession';
@@ -9,7 +10,9 @@ export function useRoomStore(roomId: string, session: Session | null) {
   const [moments, setMoments] = useState<Moment[]>([]);
   const [emaList, setEmaList] = useState<EmaPlaque[]>([]);
   const [emaDiagnostics, setEmaDiagnostics] = useState<EmaDiagnostics | null>(null);
-  const [error, setError] = useState('');
+  const [watchError, setWatchError] = useState('');
+  const [momentsError, setMomentsError] = useState('');
+  const [emaError, setEmaError] = useState('');
 
   const load = useCallback(async () => {
     const [wRes, mRes, eRes] = await Promise.allSettled([
@@ -18,33 +21,28 @@ export function useRoomStore(roomId: string, session: Session | null) {
       store.emaList()
     ]);
 
-    const errors: string[] = [];
-
     if (wRes.status === 'fulfilled') {
       setWatch(wRes.value);
+      setWatchError('');
     } else {
-      errors.push(`Watchlist: ${(wRes.reason as Error)?.message || 'Failed to load'}`);
+      setWatchError(formatUserFriendlyError(wRes.reason, 'Could not load watchlist right now.'));
     }
 
     if (mRes.status === 'fulfilled') {
       setMoments(mRes.value);
+      setMomentsError('');
     } else {
-      errors.push(`Moments: ${(mRes.reason as Error)?.message || 'Failed to load'}`);
+      setMomentsError(formatUserFriendlyError(mRes.reason, 'Could not load saved moments right now.'));
     }
 
     if (eRes.status === 'fulfilled') {
       setEmaList(eRes.value);
+      setEmaError('');
     } else {
-      errors.push(`Wishes: ${(eRes.reason as Error)?.message || 'Failed to load'}`);
+      setEmaError(formatUserFriendlyError(eRes.reason, 'Could not load wish plaques right now.'));
     }
 
     setEmaDiagnostics(store.getEmaDiagnostics?.() ?? null);
-
-    if (errors.length > 0) {
-      setError(errors.join(' | '));
-    } else {
-      setError('');
-    }
   }, [store]);
 
   useEffect(() => {
@@ -58,20 +56,42 @@ export function useRoomStore(roomId: string, session: Session | null) {
     return () => offs.forEach((o) => o());
   }, [session, load]);
 
+  const clearError = useCallback(() => {
+    setWatchError('');
+    setMomentsError('');
+    setEmaError('');
+  }, []);
+
   const run = (ping: 'wl' | 'mom' | 'ema', fn: () => Promise<void>) => async () => {
-    setError('');
+    const setFeatureErr = ping === 'wl' ? setWatchError : ping === 'mom' ? setMomentsError : setEmaError;
+    const fallback =
+      ping === 'wl'
+        ? 'Could not update watchlist right now.'
+        : ping === 'mom'
+        ? 'Could not update saved moments right now.'
+        : 'Could not update wish board right now.';
+    setFeatureErr('');
     try {
       await fn();
       await load();
       session?.transport.send(ping, {});
     } catch (e) {
-      const msg = (e as Error).message;
-      setError(msg);
+      setFeatureErr(formatUserFriendlyError(e, fallback));
       throw e;
     }
   };
+
+  const error = watchError || momentsError || emaError;
+
   return {
-    watch, moments, emaList, emaDiagnostics, error,
+    watch,
+    moments,
+    emaList,
+    emaDiagnostics,
+    error,
+    watchError,
+    momentsError,
+    emaError,
     addWatch: (t: string) => run('wl', () => store.addWatch(t.trim().slice(0, 120)))(),
     updateWatch: (id: string, p: Partial<Pick<WatchItem, 'status' | 'progress'>>) => run('wl', () => store.updateWatch(id, p))(),
     removeWatch: (id: string) => run('wl', () => store.removeWatch(id))(),
@@ -83,6 +103,7 @@ export function useRoomStore(roomId: string, session: Session | null) {
     addEma: (ema: { message: string; authorNickname: string; theme: EmaTheme; category: EmaCategory; authorId?: string }) =>
       run('ema', () => store.addEma({ ...ema, authorId: ema.authorId ?? session?.userId }))(),
     removeEma: (id: string) => run('ema', () => store.removeEma(id))(),
-    reload: load
+    reload: load,
+    clearError
   };
 }

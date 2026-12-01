@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { doesPredictionAnswerMatch, formatUserFriendlyError } from '../lib/roomUi';
 import type { PlayerScore, Prediction, PredictionAnswer, PredictionKind } from '../lib/types';
 import { createGamesStore } from '../services/gamesStore';
 import type { Session } from './useRoomSession';
@@ -38,7 +39,7 @@ export function usePredictions(
       setLeaderboard(scores);
       setError('');
     } catch (e) {
-      setError((e as Error).message);
+      setError(formatUserFriendlyError(e, 'Unable to load predictions right now.'));
     }
   }, [store, roomId, userId]);
 
@@ -100,8 +101,8 @@ export function usePredictions(
       episodeTimestamp?: number | null,
       isSpoiler = false,
       pointsReward = 10
-    ) => {
-      if (!session) return;
+    ): Promise<boolean> => {
+      if (!session) return false;
       try {
         setError('');
         const opts = options.map((t, i) => ({ id: `opt-${i + 1}`, text: t.trim() }));
@@ -118,16 +119,18 @@ export function usePredictions(
         setActiveId(created.id);
         session.transport.send('pred', { op: 'create', predictionId: created.id });
         await loadData();
+        return true;
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not post prediction.'));
+        return false;
       }
     },
     [session, store, roomId, loadData]
   );
 
   const submitAnswer = useCallback(
-    async (predictionId: string, answer: string) => {
-      if (!session || !answer.trim()) return;
+    async (predictionId: string, answer: string): Promise<boolean> => {
+      if (!session || !answer.trim()) return false;
       try {
         setError('');
         const submitted = await store.submitAnswer(
@@ -147,69 +150,97 @@ export function usePredictions(
           return { ...prev, [predictionId]: updated };
         });
         session.transport.send('pred', { op: 'submit', predictionId, userId });
+        return true;
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not submit your prediction.'));
+        return false;
       }
     },
     [session, store, roomId, userId, nickname, avatar]
   );
 
   const lockPrediction = useCallback(
-    async (predictionId: string) => {
-      if (!session) return;
+    async (predictionId: string): Promise<boolean> => {
+      if (!session || !isHost) {
+        setError('Only the room host can lock predictions.');
+        return false;
+      }
       try {
         setError('');
         const locked = await store.lockPrediction(predictionId);
         setPredictions((list) => list.map((p) => (p.id === predictionId ? locked : p)));
         session.transport.send('pred', { op: 'lock', predictionId });
+        return true;
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not lock prediction.'));
+        return false;
       }
     },
-    [session, store]
+    [session, store, isHost]
   );
 
   const revealPrediction = useCallback(
-    async (predictionId: string) => {
-      if (!session) return;
+    async (predictionId: string): Promise<boolean> => {
+      if (!session || !isHost) {
+        setError('Only the room host can reveal predictions.');
+        return false;
+      }
       try {
         setError('');
         const revealed = await store.revealPrediction(predictionId);
         setPredictions((list) => list.map((p) => (p.id === predictionId ? revealed : p)));
         await loadAnswersFor(predictionId, 'revealed');
         session.transport.send('pred', { op: 'reveal', predictionId });
+        return true;
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not reveal answers.'));
+        return false;
       }
     },
-    [session, store, loadAnswersFor]
+    [session, store, loadAnswersFor, isHost]
   );
 
   const resolvePrediction = useCallback(
-    async (predictionId: string, winningOption: string) => {
-      if (!session) return;
+    async (predictionId: string, winningOption: string): Promise<boolean> => {
+      if (!session || !isHost) {
+        setError('Only the room host can resolve predictions.');
+        return false;
+      }
+      if (!winningOption.trim()) {
+        setError('Enter or select a winning outcome.');
+        return false;
+      }
       try {
         setError('');
-        const resolved = await store.resolvePrediction(predictionId, winningOption);
+        const resolved = await store.resolvePrediction(predictionId, winningOption.trim());
         setPredictions((list) => list.map((p) => (p.id === predictionId ? resolved : p)));
+        const freshAnswers = await store.getPredictionAnswers(predictionId, userId, true);
+        setAnswers((prev) => ({ ...prev, [predictionId]: freshAnswers }));
         await loadData();
 
-        // Calculate winners for celebration broadcast
-        const ansList = answers[predictionId] ?? [];
-        const winnerIds = ansList
-          .filter((a) => a.answer.trim().toLowerCase() === winningOption.trim().toLowerCase())
+        const winnerIds = freshAnswers
+          .filter((a) =>
+            doesPredictionAnswerMatch(
+              a.answer,
+              winningOption,
+              resolved.kind,
+              resolved.options
+            )
+          )
           .map((a) => a.userId);
 
-        session.transport.send('pred', { op: 'resolve', predictionId, winningOption, winnerUserIds: winnerIds });
+        session.transport.send('pred', { op: 'resolve', predictionId, winningOption: winningOption.trim(), winnerUserIds: winnerIds });
         if (winnerIds.includes(userId)) {
           setCelebrating(true);
           setTimeout(() => setCelebrating(false), 5000);
         }
+        return true;
       } catch (e) {
-        setError((e as Error).message);
+        setError(formatUserFriendlyError(e, 'Could not resolve prediction.'));
+        return false;
       }
     },
-    [session, store, answers, loadData, userId]
+    [session, store, loadData, userId, isHost]
   );
 
   return {

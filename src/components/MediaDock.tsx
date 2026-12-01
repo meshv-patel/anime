@@ -1,25 +1,223 @@
 import { Mic, MicOff, MonitorOff, MonitorUp, Sparkles, Video, VideoOff, Volume2, VolumeX } from 'lucide-react';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { MediaManager, describeMediaError, type MediaKind } from '../media/mediaManager';
+import { resolveScreenShareControl } from '../lib/roomUi';
 import type { Peer } from '../lib/types';
+
+export interface AudioElementLike {
+  srcObject: MediaProvider | null;
+  play?: () => Promise<void> | void;
+  pause?: () => void;
+}
+
+/**
+ * Attach a remote voice MediaStream to an <audio> element with addtrack/removetrack updates,
+ * NotAllowedError autoplay blocking detection, and clean teardown on unmount/replacement.
+ */
+export function attachRemoteAudioStream(
+  el: AudioElementLike,
+  stream: MediaStream,
+  onBlockedChange?: (blocked: boolean) => void
+): () => void {
+  if (el.srcObject !== stream) {
+    el.srcObject = stream;
+  }
+
+  const attemptPlay = () => {
+    try {
+      const result = el.play?.();
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        (result as Promise<void>)
+          .then(() => {
+            onBlockedChange?.(false);
+          })
+          .catch((err: unknown) => {
+            const name = (err as { name?: string } | null)?.name;
+            if (name === 'NotAllowedError') {
+              onBlockedChange?.(true);
+            }
+          });
+      }
+    } catch (err: unknown) {
+      const name = (err as { name?: string } | null)?.name;
+      if (name === 'NotAllowedError') {
+        onBlockedChange?.(true);
+      }
+    }
+  };
+
+  attemptPlay();
+
+  const handleAddTrack = () => {
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    attemptPlay();
+  };
+
+  const handleRemoveTrack = () => {
+    const remainingAudio = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks().length : 1;
+    if (remainingAudio === 0) {
+      el.pause?.();
+      onBlockedChange?.(false);
+    } else {
+      attemptPlay();
+    }
+  };
+
+  stream.addEventListener?.('addtrack', handleAddTrack);
+  stream.addEventListener?.('removetrack', handleRemoveTrack);
+
+  return () => {
+    stream.removeEventListener?.('addtrack', handleAddTrack);
+    stream.removeEventListener?.('removetrack', handleRemoveTrack);
+    el.pause?.();
+    el.srcObject = null;
+    onBlockedChange?.(false);
+  };
+}
 
 function Tile({ stream, label }: { stream: MediaStream; label: string }) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => { if (ref.current) ref.current.srcObject = stream; }, [stream]);
   return <figure className="relative w-28 shrink-0 overflow-hidden rounded-xl bg-black"><video ref={ref} autoPlay playsInline muted className="aspect-video w-full object-cover" /><figcaption className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 text-[10px] font-bold">{label}</figcaption></figure>;
 }
-function RemoteAudio({ stream }: { stream: MediaStream }) {
+
+function RemoteAudio({
+  peerId,
+  stream,
+  onRegisterEl,
+  onBlockedChange
+}: {
+  peerId: string;
+  stream: MediaStream;
+  onRegisterEl: (peerId: string, el: HTMLAudioElement | null) => void;
+  onBlockedChange: (peerId: string, blocked: boolean) => void;
+}) {
   const ref = useRef<HTMLAudioElement>(null);
-  useEffect(() => { if (ref.current) ref.current.srcObject = stream; }, [stream]);
-  return <audio ref={ref} autoPlay />;
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    onRegisterEl(peerId, el);
+    const detach = attachRemoteAudioStream(el, stream, (blocked) => onBlockedChange(peerId, blocked));
+    return () => {
+      detach();
+      onRegisterEl(peerId, null);
+    };
+  }, [peerId, stream, onRegisterEl, onBlockedChange]);
+
+  return <audio ref={ref} autoPlay playsInline />;
+}
+
+/**
+ * Persistent voice-chat audio layer rendered outside fullscreen-hidden UI
+ * so entering or exiting fullscreen never unmounts remote audio elements.
+ */
+export function RemoteAudioReceivers({
+  media,
+  suppressFloatingPrompt = false,
+  onBlockedStateChange
+}: {
+  media: MediaManager;
+  suppressFloatingPrompt?: boolean;
+  onBlockedStateChange?: (blocked: boolean, retry: () => void) => void;
+}) {
+  useSyncExternalStore((cb) => media.subscribe(cb), () => media.version, () => media.version);
+  const audioElsRef = useRef<Record<string, HTMLAudioElement | null>>({});
+  const [blockedPeers, setBlockedPeers] = useState<Record<string, boolean>>({});
+
+  const registerEl = useCallback((peerId: string, el: HTMLAudioElement | null) => {
+    if (el) audioElsRef.current[peerId] = el;
+    else delete audioElsRef.current[peerId];
+  }, []);
+
+  const handleBlockedChange = useCallback((peerId: string, blocked: boolean) => {
+    setBlockedPeers((prev) => {
+      if (Boolean(prev[peerId]) === blocked) return prev;
+      const next = { ...prev };
+      if (blocked) next[peerId] = true;
+      else delete next[peerId];
+      return next;
+    });
+  }, []);
+
+  const remotes = [...media.remote.entries()];
+  const remotesRef = useRef(remotes);
+  remotesRef.current = remotes;
+  const hasBlockedAudio = remotes.some(([id, r]) => r.mic && blockedPeers[id]);
+
+  const handleRetryAudio = useCallback(() => {
+    for (const [id, r] of remotesRef.current) {
+      if (!r.mic) continue;
+      const el = audioElsRef.current[id];
+      if (!el) continue;
+      if (el.srcObject !== r.mic) el.srcObject = r.mic;
+      try {
+        const res = el.play?.();
+        if (res && typeof res.then === 'function') {
+          res.then(() => handleBlockedChange(id, false)).catch(() => {});
+        } else {
+          handleBlockedChange(id, false);
+        }
+      } catch {
+        // Still blocked; keep recovery prompt visible
+      }
+    }
+  }, [handleBlockedChange]);
+
+  useEffect(() => {
+    onBlockedStateChange?.(hasBlockedAudio, handleRetryAudio);
+  }, [hasBlockedAudio, handleRetryAudio, onBlockedStateChange]);
+
+  useEffect(() => {
+    return () => {
+      onBlockedStateChange?.(false, () => {});
+    };
+  }, [onBlockedStateChange]);
+
+  return (
+    <>
+      <div className="sr-only" aria-hidden="true" data-voice-audio-layer="true">
+        {remotes.map(
+          ([id, r]) =>
+            r.mic && (
+              <RemoteAudio
+                key={id + 'a'}
+                peerId={id}
+                stream={r.mic}
+                onRegisterEl={registerEl}
+                onBlockedChange={handleBlockedChange}
+              />
+            )
+        )}
+      </div>
+      {hasBlockedAudio && !suppressFloatingPrompt && (
+        <div className="fixed bottom-20 right-4 z-[60]">
+          <button
+            type="button"
+            onClick={handleRetryAudio}
+            data-voice-recovery="external"
+            className="btn-lantern flex items-center gap-2 px-4 py-2 text-xs font-extrabold shadow-xl"
+          >
+            <Volume2 size={15} />
+            <span>Tap to enable voice audio</span>
+          </button>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function MediaDock({ media, peers, myId, isHost }: { media: MediaManager; peers: Peer[]; myId: string; isHost?: boolean }) {
-  useSyncExternalStore((cb) => media.subscribe(cb), () => media.version);
+  useSyncExternalStore((cb) => media.subscribe(cb), () => media.version, () => media.version);
   const [err, setErr] = useState('');
   const sup = MediaManager.support();
   const remoteSharer = media.remoteSharer();
   const nameOf = (id: string) => peers.find((p) => p.clientId === id)?.nickname ?? 'Someone';
+
+  const isScreenLocal = media.isLocal('screen');
+  const screenControl = resolveScreenShareControl(Boolean(isHost), isScreenLocal);
 
   const toggle = async (kind: MediaKind) => {
     setErr('');
@@ -36,7 +234,6 @@ export function MediaDock({ media, peers, myId, isHost }: { media: MediaManager;
     } catch (e) { setErr(describeMediaError(e, kind).message); }
   };
 
-  const isScreenLocal = media.isLocal('screen');
   const hasLocalScreenAudio = media.hasScreenAudio();
   const hasRemoteScreenAudio = remoteSharer ? media.hasScreenAudio(remoteSharer) : false;
   const remotes = [...media.remote.entries()];
@@ -44,8 +241,8 @@ export function MediaDock({ media, peers, myId, isHost }: { media: MediaManager;
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        {/* Primary Screen Share button (Host Only) */}
-        {isHost && (
+        {/* Screen Share button: start requires host; stopping locally active capture is always allowed */}
+        {screenControl.visible && (
           <button
             className={`btn ${isScreenLocal ? 'bg-sakura-500 text-white hover:bg-sakura-600' : 'btn-lantern'}`}
             aria-pressed={isScreenLocal}
@@ -105,6 +302,11 @@ export function MediaDock({ media, peers, myId, isHost }: { media: MediaManager;
               )}
             </div>
           )}
+          {!isHost && (
+            <p className="text-xs text-amber-200 border-t border-sakura-400/20 pt-1.5">
+              Hosting role was transferred to another member. You can stop your local screen capture using the button above.
+            </p>
+          )}
         </div>
       )}
 
@@ -132,8 +334,7 @@ export function MediaDock({ media, peers, myId, isHost }: { media: MediaManager;
         </div>
       )}
 
-      {/* Voice chat audio receivers */}
-      {remotes.map(([id, r]) => r.mic && <RemoteAudio key={id + 'a'} stream={r.mic} />)}
+      {/* Voice chat audio receivers are mounted persistently via <RemoteAudioReceivers /> in RoomPage */}
 
       <div className="rounded-xl bg-white/5 border border-white/10 p-2.5 text-xs text-paper/60 space-y-1">
         <p className="font-semibold text-paper/80 flex items-center gap-1.5">

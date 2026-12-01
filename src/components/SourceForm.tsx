@@ -23,7 +23,13 @@ export function SourceForm({ canControl, onLoad, onLocal }: { canControl: boolea
 
   return (
     <div className="space-y-3">
-      <div className="grid gap-2 sm:grid-cols-[1fr_12rem_auto]">
+      <form
+        className="grid gap-2 sm:grid-cols-[1fr_12rem_auto]"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (canControl && url.trim()) submit();
+        }}
+      >
         <input
           className="field py-2.5"
           placeholder="Direct MP4 or HLS (.m3u8) URL"
@@ -41,10 +47,10 @@ export function SourceForm({ canControl, onLoad, onLocal }: { canControl: boolea
           onChange={(e) => setTitle(e.target.value)}
           disabled={!canControl}
         />
-        <button className="btn-lantern" onClick={submit} disabled={!canControl || !url.trim()}>
+        <button type="submit" className="btn-lantern" disabled={!canControl || !url.trim()}>
           <Link2 size={16} /> Load URL
         </button>
-      </div>
+      </form>
 
       <div className="flex flex-wrap items-center gap-2">
         <label className={`btn-ghost text-xs cursor-pointer ${canControl ? '' : 'pointer-events-none opacity-40'}`}>

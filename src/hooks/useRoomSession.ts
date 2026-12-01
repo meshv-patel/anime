@@ -17,6 +17,89 @@ import { addHistory } from '../lib/storage';
 
 export interface Session { transport: Transport; sync: SyncService; media: MediaManager; userId: string }
 
+export interface HostTransferParams {
+  roomId: string;
+  currentUserId: string;
+  targetUserId: string;
+  getExpectedPublicKey: (roomId: string) => Promise<string | null>;
+  clearHostKeyPair: (roomId: string, expectedPublicKeyStr?: string) => Promise<boolean | void>;
+  transferHostRpc: (roomId: string, targetUserId: string) => Promise<RoomInfo>;
+  isLocalScreenSharing: () => boolean;
+  stopLocalScreen: () => void;
+  onRoomUpdated: (room: RoomInfo) => void;
+  notifyRoomHostChanged: () => void;
+  onCleanupDiagnostic?: (warnings: string[]) => void;
+}
+
+export interface HostTransferResult {
+  room: RoomInfo;
+  cleanupErrors: string[];
+}
+
+/**
+ * Execute host transfer cleanly: RPC commitment runs first so a failed transfer preserves
+ * keys and host state, while post-RPC cleanup/notifications run independently without
+ * misreporting a successful server transfer as failed.
+ */
+export async function performHostTransfer(params: HostTransferParams): Promise<HostTransferResult> {
+  let expectedPub: string | null = null;
+  const cleanupErrors: string[] = [];
+
+  try {
+    expectedPub = (await params.getExpectedPublicKey(params.roomId))?.trim() || null;
+  } catch (e) {
+    const msg = `Could not inspect prior host signing key before transfer: ${(e as Error)?.message ?? String(e)}`;
+    console.warn('[security]', msg);
+    cleanupErrors.push(msg);
+  }
+
+  // Server ownership commitment: let RPC failure propagate untouched
+  const updatedRoom = await params.transferHostRpc(params.roomId, params.targetUserId);
+  params.onRoomUpdated(updatedRoom);
+
+  if (updatedRoom.hostId !== params.currentUserId) {
+    if (!expectedPub) {
+      const msg = 'Skipped local host key cleanup because prior public key identity could not be verified.';
+      console.warn('[security]', msg);
+      cleanupErrors.push(msg);
+    } else {
+      try {
+        await params.clearHostKeyPair(params.roomId, expectedPub);
+      } catch (e) {
+        const msg = `Local host key cleanup failed after transfer: ${(e as Error)?.message ?? String(e)}`;
+        console.warn('[security]', msg);
+        cleanupErrors.push(msg);
+      }
+    }
+
+    let screenStopAttempted = false;
+    try {
+      if (!screenStopAttempted && params.isLocalScreenSharing()) {
+        screenStopAttempted = true;
+        params.stopLocalScreen();
+      }
+    } catch (e) {
+      const msg = `Could not stop previous local screen capture after transfer: ${(e as Error)?.message ?? String(e)}`;
+      console.warn('[media]', msg);
+      cleanupErrors.push(msg);
+    }
+  }
+
+  try {
+    params.notifyRoomHostChanged();
+  } catch (e) {
+    const msg = `Could not broadcast host change notification after transfer: ${(e as Error)?.message ?? String(e)}`;
+    console.warn('[realtime]', msg);
+    cleanupErrors.push(msg);
+  }
+
+  if (cleanupErrors.length > 0) {
+    params.onCleanupDiagnostic?.(cleanupErrors);
+  }
+
+  return { room: updatedRoom, cleanupErrors };
+}
+
 /** Central lifecycle owner: join → transport → sync → media → heartbeat/host-monitor → cleanup. One subscription per room. */
 export function useRoomSession(roomId: string, profile: Profile) {
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -32,6 +115,7 @@ export function useRoomSession(roomId: string, profile: Profile) {
   const roomRef = useRef<RoomInfo | null>(null);
   const peersRef = useRef<Peer[]>([]);
   const hostOnlyRef = useRef(false);
+  const transferCleanupWarningsRef = useRef<string[]>([]);
   const profileRef = useRef(profile);
   profileRef.current = profile;
 
@@ -243,10 +327,25 @@ export function useRoomSession(roomId: string, profile: Profile) {
 
   const transferHost = useCallback(async (peer: Peer) => {
     if (!session || !isHost) return;
-    await api.clearHostKeyPair(roomId);
-    const nr = await api.transferHost(roomId, peer.userId);
-    roomRef.current = nr; setRoom(nr);
-    session.transport.send('host', {});
+    transferCleanupWarningsRef.current = [];
+    await performHostTransfer({
+      roomId,
+      currentUserId: session.userId,
+      targetUserId: peer.userId,
+      getExpectedPublicKey: (id) => api.resolveExpectedHostPublicKey(id, roomRef.current?.hostPubkey),
+      clearHostKeyPair: api.clearHostKeyPair,
+      transferHostRpc: api.transferHost,
+      isLocalScreenSharing: () => session.media.isLocal('screen'),
+      stopLocalScreen: () => session.media.stop('screen'),
+      onRoomUpdated: (nr) => {
+        roomRef.current = nr;
+        setRoom(nr);
+      },
+      notifyRoomHostChanged: () => session.transport.send('host', {}),
+      onCleanupDiagnostic: (warnings) => {
+        transferCleanupWarningsRef.current = warnings;
+      }
+    });
   }, [session, isHost, roomId]);
 
   const getDiagnostics = useCallback(async () => {
@@ -284,6 +383,7 @@ export function useRoomSession(roomId: string, profile: Profile) {
       })),
       lastMediaError: session?.media.lastError?.message ?? null,
       lastTransportError: (session?.transport as any)?.lastError ?? null,
+      lastHostTransferCleanupWarnings: transferCleanupWarningsRef.current,
       webrtcPeers: peerDiags,
       timestamp: new Date().toISOString()
     };

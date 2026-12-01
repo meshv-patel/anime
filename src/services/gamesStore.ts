@@ -1,4 +1,5 @@
 import { liveConfigured } from '../lib/env';
+import { doesPredictionAnswerMatch, isRealWinnerNickname, selectCurrentBingoGame, type BingoGameSortable } from '../lib/roomUi';
 import { readJson, writeJson } from '../lib/storage';
 import { uid } from '../lib/ids';
 import type {
@@ -94,7 +95,13 @@ class LocalGamesStore implements GamesStore {
   // ── Bingo ──
   async getBingoGame(roomId: string): Promise<BingoGame | null> {
     const game = readJson<BingoGame | null>(this.gk(roomId), null);
-    return game && game.status !== 'reset' ? game : null;
+    if (!game) return null;
+    return selectCurrentBingoGame([
+      {
+        ...game,
+        winnerNickname: isRealWinnerNickname(game.winnerNickname) ? game.winnerNickname.trim() : undefined
+      }
+    ]);
   }
 
   async createBingoGame(roomId: string, mode: BingoMode, category: BingoCategory, tropes: BingoTrope[], seed: string, creatorUserId = 'user-1'): Promise<{ game: BingoGame; board: BingoBoard }> {
@@ -201,11 +208,12 @@ class LocalGamesStore implements GamesStore {
       throw new Error('Board does not have a complete Bingo line');
     }
 
+    const validWinnerNickname = isRealWinnerNickname(nickname) ? nickname.trim() : undefined;
     const updatedGame: BingoGame = {
       ...game,
       status: 'completed',
       winnerId: userId,
-      winnerNickname: nickname
+      winnerNickname: validWinnerNickname
     };
     writeJson(this.gk(board.roomId), updatedGame);
 
@@ -216,7 +224,7 @@ class LocalGamesStore implements GamesStore {
       existing.score += 25;
       existing.bingosWon += 1;
     } else {
-      scores.push({ userId, nickname, score: 25, predictionsWon: 0, bingosWon: 1 });
+      scores.push({ userId, nickname: validWinnerNickname || 'Player', score: 25, predictionsWon: 0, bingosWon: 1 });
     }
     writeJson(this.lk(board.roomId), scores);
 
@@ -423,8 +431,14 @@ class LocalGamesStore implements GamesStore {
         throw new Error('Only the room host can resolve this prediction');
       }
     }
+    const trimmedWin = winningOption.trim();
+    if (!trimmedWin) {
+      throw new Error('Winning option must not be empty');
+    }
     if (pred.kind === 'choice') {
-      const exists = pred.options.some((o) => o.text.trim().toLowerCase() === winningOption.trim().toLowerCase());
+      const exists = pred.options.some(
+        (o) => o.text.trim() === trimmedWin || o.id.trim() === trimmedWin
+      );
       if (!exists) {
         throw new Error('Winning option does not match any registered prediction option');
       }
@@ -443,7 +457,7 @@ class LocalGamesStore implements GamesStore {
     const scores = await this.getLeaderboard(pred.roomId);
 
     for (const a of answers) {
-      a.isCorrect = a.answer.trim().toLowerCase() === winningOption.trim().toLowerCase();
+      a.isCorrect = doesPredictionAnswerMatch(a.answer, winningOption, pred.kind, pred.options);
       if (a.isCorrect) {
         const sc = scores.find((s) => s.userId === a.userId);
         if (sc) {
@@ -472,8 +486,11 @@ class LocalGamesStore implements GamesStore {
 }
 
 // ── Live Supabase Store Implementation ──
-class LiveGamesStore implements GamesStore {
-  private sb = () => getSupabase();
+export class LiveGamesStore implements GamesStore {
+  private sb: () => ReturnType<typeof getSupabase>;
+  constructor(sb: () => ReturnType<typeof getSupabase> = () => getSupabase()) {
+    this.sb = sb;
+  }
   private check<T>(r: { data: T; error: { message: string } | null }): T {
     if (r.error) throw new Error(r.error.message);
     return r.data;
@@ -484,21 +501,25 @@ class LiveGamesStore implements GamesStore {
       .from('bingo_games')
       .select('*')
       .eq('room_id', roomId)
-      .eq('status', 'active')
       .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (error || !data) return null;
-    return {
-      id: data.id,
-      roomId: data.room_id,
-      mode: data.mode,
-      status: data.status,
-      category: data.category,
-      seed: data.seed,
-      winnerId: data.winner_id,
-      createdAt: Date.parse(data.created_at)
-    };
+      .limit(10);
+    if (error) {
+      throw new Error(error.message);
+    }
+    if (!data || data.length === 0) return null;
+    const mapped: BingoGameSortable[] = (data as any[]).map((row) => ({
+      id: row.id,
+      roomId: row.room_id,
+      mode: row.mode,
+      status: row.status,
+      category: row.category,
+      seed: row.seed,
+      winnerId: row.winner_id,
+      winnerNickname: isRealWinnerNickname(row.winner_nickname) ? row.winner_nickname.trim() : undefined,
+      createdAt: Date.parse(row.created_at),
+      createdAtRaw: typeof row.created_at === 'string' ? row.created_at : null
+    }));
+    return selectCurrentBingoGame(mapped);
   }
 
   async createBingoGame(roomId: string, mode: BingoMode, category: BingoCategory, tropes: BingoTrope[], seed: string): Promise<{ game: BingoGame; board: BingoBoard }> {
@@ -546,9 +567,19 @@ class LiveGamesStore implements GamesStore {
     return Array.from(new Set([12, ...(data ?? []).map((m: any) => m.index)]));
   }
 
-  async claimBingoWin(gameId: string, boardId: string, _userId: string, _nickname: string): Promise<BingoGame> {
+  async claimBingoWin(gameId: string, boardId: string, _userId: string, nickname: string): Promise<BingoGame> {
     const res = this.check(await this.sb().rpc('claim_bingo_win', { p_game: gameId, p_board: boardId }));
-    return { id: res.id, roomId: res.room_id, mode: res.mode, status: res.status, category: res.category, seed: res.seed, winnerId: res.winner_id, createdAt: Date.parse(res.created_at) };
+    return {
+      id: res.id,
+      roomId: res.room_id,
+      mode: res.mode,
+      status: res.status,
+      category: res.category,
+      seed: res.seed,
+      winnerId: res.winner_id,
+      winnerNickname: isRealWinnerNickname(nickname) ? nickname.trim() : undefined,
+      createdAt: Date.parse(res.created_at)
+    };
   }
 
   async resetBingoGame(gameId: string, _roomId: string): Promise<void> {

@@ -99,9 +99,8 @@ class LiveStore implements RoomStore {
     }
 
     let rows: any[] = [];
-    let otherCards: Array<{ id: string; roomId: string; nickname: string; message: string }> = [];
 
-    // 1. Primary query: fetch ema_cards for this specific room
+    // Fetch ema_cards strictly for this room
     const res = await sb
       .from('ema_cards')
       .select('*')
@@ -123,26 +122,6 @@ class LiveStore implements RoomStore {
 
     rows = res.data ?? [];
 
-    // 2. Cross-room diagnostic query: check if any cards exist under other room IDs for membership
-    try {
-      const anyRes = await sb
-        .from('ema_cards')
-        .select('id, room_id, author_nickname, message')
-        .neq('room_id', cleanRoom)
-        .limit(5);
-
-      if (anyRes.data && anyRes.data.length > 0) {
-        otherCards = anyRes.data.map((c: any) => ({
-          id: c.id,
-          roomId: c.room_id,
-          nickname: c.author_nickname,
-          message: c.message ? c.message.slice(0, 30) : ''
-        }));
-      }
-    } catch {
-      // Non-critical diagnostic check
-    }
-
     this.lastDiagnostics = {
       currentRoomId: cleanRoom,
       storeRoomId: this.room,
@@ -150,8 +129,8 @@ class LiveStore implements RoomStore {
       rowsReturned: rows.length,
       reactStateCount: rows.length,
       lastFetchedAt: Date.now(),
-      otherRoomCards: otherCards,
-      rawSampleRow: rows[0] ?? null
+      otherRoomCards: [],
+      rawSampleRow: null
     };
 
     return rows.map((r: any) => ({

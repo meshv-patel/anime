@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
-import { Bookmark, ChevronsRight, Clapperboard, Copy, Crown, ListVideo, MessagesSquare, Settings, Wifi, WifiOff, Columns2, Rows2, Dices, Activity, MonitorUp, MonitorOff, Scroll } from 'lucide-react';
+import { Bookmark, Check, ChevronsRight, Clapperboard, Copy, Crown, ListVideo, MessagesSquare, Settings, Wifi, WifiOff, Columns2, Rows2, Dices, Activity, MonitorUp, MonitorOff, Scroll } from 'lucide-react';
 import { Chat } from '../components/Chat';
 import { DiagnosticsOverlay } from '../components/DiagnosticsOverlay';
 import { EmaPanel } from '../components/EmaPanel';
 import { GamesPanel } from '../components/GamesPanel';
-import { MediaDock } from '../components/MediaDock';
+import { MediaDock, RemoteAudioReceivers } from '../components/MediaDock';
 import { ModeBadge } from '../components/ModeBadge';
 import { MomentsPanel, RoomPanel, WatchlistPanel } from '../components/Panels';
 import { ReactionBar } from '../components/ReactionBar';
@@ -21,10 +21,18 @@ import { useRoomSession } from '../hooks/useRoomSession';
 import { useRoomStore } from '../hooks/useRoomStore';
 import { liveConfigured } from '../lib/env';
 import { isValidRoomId } from '../lib/ids';
+import {
+  formatUserFriendlyError,
+  getNextTabForKey,
+  resolveNextViewMode,
+  resolveScreenShareControl,
+  ROOM_TAB_ORDER,
+  type RoomTab
+} from '../lib/roomUi';
 import { loadPrefs, loadProfile, savePrefs, type Prefs } from '../lib/storage';
 import type { MediaSource, Profile } from '../lib/types';
 
-type Tab = 'chat' | 'list' | 'moments' | 'ema' | 'games' | 'room';
+type Tab = RoomTab;
 const noopSub = () => () => {};
 
 export default function RoomPage() {
@@ -51,10 +59,29 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const [localFile, setLocalFile] = useState<LocalFile | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
+  const [inviteStatus, setInviteStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [screenErr, setScreenErr] = useState('');
+  const [voiceAudioBlocked, setVoiceAudioBlocked] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
+  const retryVoiceAudioRef = useRef<() => void>(() => {});
   const tablistRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const cdTimer = useRef<ReturnType<typeof setInterval>>();
+  const inviteTimer = useRef<ReturnType<typeof setTimeout>>();
+  const prevScreenActiveRef = useRef(false);
+
+  const handleVoiceAudioStateChange = useCallback((blocked: boolean, retry: () => void) => {
+    retryVoiceAudioRef.current = retry;
+    setVoiceAudioBlocked(blocked);
+  }, []);
+
+  const handleRetryVoiceAudio = useCallback(() => {
+    retryVoiceAudioRef.current();
+  }, []);
+
+  const handleDismissScreenError = useCallback(() => {
+    setScreenErr('');
+  }, []);
 
   const S = useRoomSession(roomId, profile);
   const { session, peers } = S;
@@ -72,26 +99,56 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const screenStream = media ? (media.local.screen ?? (remoteSharerId ? media.remote.get(remoteSharerId)?.screen ?? null : null)) : null;
   const sharerName = peers.find((p) => p.clientId === (screenState.sharerId ?? remoteSharerId))?.nickname ?? 'Someone';
   const isScreenSharing = media?.isLocal('screen') ?? false;
+  const screenActive = isScreenSharing || Boolean(remoteSharerId) || Boolean(screenStream);
+  const shareControl = resolveScreenShareControl(S.isHost, isScreenSharing);
 
-  // Jump to the shared screen when someone else starts sharing or when we start sharing
+  // Sync viewMode with screen-share start/end transitions (including browser stop / host disconnect)
   useEffect(() => {
-    if (remoteSharerId || isScreenSharing) {
-      setViewMode('screen');
+    const nextMode = resolveNextViewMode(viewMode, prevScreenActiveRef.current, screenActive);
+    prevScreenActiveRef.current = screenActive;
+    if (nextMode !== viewMode) {
+      setViewMode(nextMode);
     }
-  }, [remoteSharerId, isScreenSharing]);
+    if (screenActive) {
+      setScreenErr('');
+    }
+  }, [screenActive, viewMode]);
 
   const handleStartScreen = async () => {
+    if (!S.isHost) return;
+    setScreenErr('');
     try {
       await media?.start('screen');
       setViewMode('screen');
     } catch (e) {
-      console.warn('Failed to start screen share', e);
+      setScreenErr(
+        formatUserFriendlyError(e, 'Could not start screen sharing. Check browser permissions and try again.')
+      );
     }
   };
 
   const handleStopScreen = () => {
+    setScreenErr('');
     media?.stop('screen');
+    setViewMode('video');
   };
+
+  const handleCopyInvite = async () => {
+    if (inviteTimer.current) clearTimeout(inviteTimer.current);
+    const url = `${window.location.origin}/room/${roomId}`;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(url);
+      setInviteStatus('copied');
+    } catch {
+      setInviteStatus('failed');
+    }
+    inviteTimer.current = setTimeout(() => setInviteStatus('idle'), 2500);
+  };
+
+  useEffect(() => () => { if (inviteTimer.current) clearTimeout(inviteTimer.current); }, []);
 
   // A local-file source needs each viewer's own copy; forget ours when the source changes to something else.
   useEffect(() => {
@@ -121,16 +178,32 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   };
   const loadSource = (s: MediaSource) => session?.sync.setSource(s);
 
-  // Auto-scroll selected tab into view in the horizontally scrollable tabstrip
+  // Auto-scroll selected tab into view in the horizontally scrollable tabstrip and clear stale cross-tab errors
   useEffect(() => {
     const el = tabRefs.current[tab];
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
     }
+    store.clearError();
     if (tab === 'ema') {
       void store.reload();
     }
   }, [tab]);
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const nextTab = getNextTabForKey(tab, e.key, ROOM_TAB_ORDER);
+    if (nextTab) {
+      e.preventDefault();
+      setTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      const targetTab = ROOM_TAB_ORDER.find((id) => tabRefs.current[id] === document.activeElement);
+      if (targetTab) {
+        e.preventDefault();
+        setTab(targetTab);
+      }
+    }
+  };
 
   const handleGetDiagnostics = useCallback(async () => {
     const base = await S.getDiagnostics();
@@ -144,8 +217,18 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
     };
   }, [S, media, store.emaDiagnostics, store.emaList.length]);
 
-  if (S.phase === 'error') return <Fail msg={S.error} />;
-  if (S.phase === 'loading' || !session || !S.room) return <div className="grid min-h-screen place-items-center"><span className="h-10 w-10 animate-spin rounded-full border-4 border-white/20 border-t-lantern-400" role="status" aria-label="Joining room" /></div>;
+  if (S.phase === 'error') return <Fail msg={formatUserFriendlyError(S.error, 'Could not join this room. Check your connection and try again.')} />;
+  if (S.phase === 'loading' || !session || !S.room) {
+    return (
+      <div className="grid min-h-screen place-items-center p-6">
+        <div className="text-center space-y-3" role="status" aria-live="polite" aria-label="Joining room">
+          <span className="mx-auto block h-10 w-10 animate-spin rounded-full border-4 border-white/20 border-t-lantern-400" aria-hidden="true" />
+          <p className="font-display text-lg font-bold text-paper">Joining watch room…</p>
+          <p className="text-xs text-paper/70">Connecting to your friends and preparing the room</p>
+        </div>
+      </div>
+    );
+  }
 
   const connected = S.status === 'connected';
   const inviteUrl = `${window.location.origin}/room/${roomId}`;
@@ -163,26 +246,44 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   return (
     <div className={`relative mx-auto ${isFs ? 'p-0 m-0 max-w-none' : 'max-w-[1500px] px-3 pb-10 pt-3 sm:px-5'}`}>
       <SeasonalAtmosphere />
+      {/* Persistent voice-chat audio receivers mounted outside fullscreen-hidden layout */}
+      <RemoteAudioReceivers
+        media={session.media}
+        suppressFloatingPrompt={isFs}
+        onBlockedStateChange={handleVoiceAudioStateChange}
+      />
       {!isFs && (
         <header className="relative z-10 mb-3 flex flex-wrap items-center gap-3">
           <Link to="/" className="font-display text-lg font-extrabold">🌸 Anime Together</Link>
           <ModeBadge />
           <span role="status" className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${connected ? 'bg-emerald-400/15 text-emerald-300' : 'bg-sakura-500/25 text-sakura-200'}`}>{connected ? <Wifi size={13} /> : <WifiOff size={13} />}{connected ? 'Connected' : S.status === 'connecting' ? 'Connecting…' : S.status === 'reconnecting' ? 'Reconnecting…' : 'Offline'}</span>
-          {S.isHost && (
+          {shareControl.visible && (
             <button
-              className={`btn ${isScreenSharing ? 'bg-sakura-500 text-white hover:bg-sakura-600' : 'btn-lantern'} flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold shadow-md`}
-              onClick={() => void (isScreenSharing ? handleStopScreen() : handleStartScreen())}
-              title={isScreenSharing ? 'Stop screen sharing' : 'Start sharing screen & audio'}
+              className={`btn ${shareControl.action === 'stop' ? 'bg-sakura-500 text-white hover:bg-sakura-600' : 'btn-lantern'} flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold shadow-md`}
+              onClick={() => void (shareControl.action === 'stop' ? handleStopScreen() : handleStartScreen())}
+              title={shareControl.action === 'stop' ? 'Stop screen sharing' : 'Start sharing screen & audio'}
             >
-              {isScreenSharing ? <MonitorOff size={14} /> : <MonitorUp size={14} />}
-              <span>{isScreenSharing ? 'Stop Sharing' : 'Share Screen'}</span>
+              {shareControl.action === 'stop' ? <MonitorOff size={14} /> : <MonitorUp size={14} />}
+              <span>{shareControl.action === 'stop' ? 'Stop Sharing' : 'Share Screen'}</span>
             </button>
           )}
           <div className="ml-auto flex items-center gap-2">
             <div className="flex -space-x-2">{peers.map((p) => <Avatar key={p.clientId} value={p.avatar} size={32} title={p.nickname + (p.userId === S.room!.hostId ? ' (host)' : '')} />)}</div>
             <Furin />
             <button className={`icon-btn ${diagOpen ? 'bg-lantern-400 text-ink-950' : ''}`} onClick={() => setDiagOpen(!diagOpen)} aria-label="Toggle diagnostics" title="Toggle diagnostics (Ctrl+Shift+D)"><Activity size={16} /></button>
-            <button className="icon-btn" onClick={() => void navigator.clipboard?.writeText(inviteUrl)} aria-label="Copy invitation link" title="Copy invitation link"><Copy size={16} /></button>
+            <button
+              className={`icon-btn relative ${inviteStatus === 'copied' ? 'bg-emerald-500/25 text-emerald-300' : inviteStatus === 'failed' ? 'bg-sakura-500/25 text-sakura-200' : ''}`}
+              onClick={() => void handleCopyInvite()}
+              aria-label={inviteStatus === 'copied' ? 'Invitation link copied' : inviteStatus === 'failed' ? 'Could not copy link automatically. Open Room tab to copy.' : 'Copy invitation link'}
+              title={inviteStatus === 'copied' ? 'Copied!' : inviteStatus === 'failed' ? 'Copy blocked — check Room tab' : 'Copy invitation link'}
+            >
+              {inviteStatus === 'copied' ? <Check size={16} /> : <Copy size={16} />}
+            </button>
+            {inviteStatus !== 'idle' && (
+              <span role="status" aria-live="polite" className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${inviteStatus === 'copied' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sakura-500/20 text-sakura-200'}`}>
+                {inviteStatus === 'copied' ? 'Link copied' : 'Copy blocked · see Room tab'}
+              </span>
+            )}
             <button className={`icon-btn ${theater ? 'bg-lantern-400 text-ink-950' : ''}`} aria-pressed={theater} onClick={() => setTheater(!theater)} aria-label="Theater mode" title="Theater mode">{theater ? <Rows2 size={16} /> : <Clapperboard size={16} />}</button>
             <button className="icon-btn relative" aria-pressed={panelOpen} onClick={() => setPanelOpen(!panelOpen)} aria-label={panelOpen ? 'Collapse side panel' : 'Expand side panel'} title="Toggle side panel">{panelOpen ? <ChevronsRight size={16} /> : <Columns2 size={16} />}
               {!panelOpen && chat.unread > 0 && <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-lantern-400 px-1 text-[10px] font-extrabold text-ink-950">{chat.unread}</span>}</button>
@@ -191,6 +292,12 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
       )}
 
       {!isFs && !connected && <p role="alert" className="relative z-10 mb-3 rounded-2xl bg-sakura-500/20 px-4 py-2 text-sm">{S.status === 'offline' ? 'Realtime is unavailable, so nothing you do will reach other people.' : 'Realtime connection interrupted. Reconnecting; playback, chat and reactions may not reach others until it returns.'}</p>}
+      {!isFs && screenErr && (
+        <div role="alert" className="relative z-10 mb-3 flex items-center justify-between gap-3 rounded-2xl bg-sakura-500/20 px-4 py-2 text-sm text-sakura-200">
+          <span>{screenErr}</span>
+          <button type="button" onClick={() => setScreenErr('')} className="text-xs font-bold text-paper/80 hover:text-paper" aria-label="Dismiss screen share error">Dismiss</button>
+        </div>
+      )}
 
       <div className={`relative z-10 grid gap-4 ${sideVisible && !theater && !isFs ? 'lg:grid-cols-[minmax(0,1fr)_380px]' : ''}`}>
         <main className="min-w-0 space-y-4">
@@ -223,45 +330,47 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
             countdown={countdown}
             theater={theater}
             onPickLocal={pickLocal}
+            voiceAudioBlocked={voiceAudioBlocked}
+            onRetryVoiceAudio={handleRetryVoiceAudio}
+            screenError={screenErr}
+            onDismissScreenError={handleDismissScreenError}
           />
 
           {!isFs && (
-            <>
-              <section className="panel flex flex-wrap items-center gap-4 p-4">
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-display text-xl font-bold">
-                    {isScreenSharing
-                      ? '📺 Sharing your screen & audio'
-                      : remoteSharerId
-                      ? `📺 Watching ${sharerName}'s screen share`
-                      : S.source?.title ?? 'Ready for screen sharing'}
-                  </p>
-                  <p className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-paper/60">
-                    <span className="flex items-center gap-1"><Crown size={12} className="text-lantern-400" />Host: {host?.nickname ?? 'away'}{S.isHost && ' (you)'}</span>
-                    <span>{S.hostOnly ? 'Host controls playback' : 'Everyone can control playback'}</span>
-                  </p>
-                </div>
-                <ReactionBar onReact={rx.send} disabled={!connected} />
-              </section>
-
-              <div className="grid gap-4 xl:grid-cols-2">
-                <section className="panel p-4">
-                  <h2 className="mb-3 font-bold flex items-center justify-between">
-                    <span>Watch party audio &amp; video</span>
-                    <span className="text-xs font-normal text-paper/50">Primary Experience</span>
-                  </h2>
-                  <MediaDock media={session.media} peers={peers} myId={session.transport.clientId} isHost={S.isHost} />
-                </section>
-                <section className="panel p-4">
-                  <h2 className="mb-3 font-bold flex items-center justify-between">
-                    <span>Alternative: Direct video link</span>
-                    <span className="text-xs font-normal text-paper/50">MP4 / HLS Stream</span>
-                  </h2>
-                  <SourceForm canControl={S.canControl} onLoad={loadSource} onLocal={loadLocalAsSource} />
-                </section>
+            <section className="panel flex flex-wrap items-center gap-4 p-4">
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-display text-xl font-bold">
+                  {isScreenSharing
+                    ? '📺 Sharing your screen & audio'
+                    : remoteSharerId
+                    ? `📺 Watching ${sharerName}'s screen share`
+                    : S.source?.title ?? 'Ready for screen sharing'}
+                </p>
+                <p className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-paper/60">
+                  <span className="flex items-center gap-1"><Crown size={12} className="text-lantern-400" />Host: {host?.nickname ?? 'away'}{S.isHost && ' (you)'}</span>
+                  <span>{S.hostOnly ? 'Host controls playback' : 'Everyone can control playback'}</span>
+                </p>
               </div>
-            </>
+              <ReactionBar onReact={rx.send} disabled={!connected} />
+            </section>
           )}
+
+          <div className={`grid gap-4 xl:grid-cols-2 ${isFs ? 'hidden' : ''}`} aria-hidden={isFs || undefined}>
+            <section className="panel p-4">
+              <h2 className="mb-3 font-bold flex items-center justify-between">
+                <span>Watch party audio &amp; video</span>
+                <span className="text-xs font-normal text-paper/50">Primary Experience</span>
+              </h2>
+              <MediaDock media={session.media} peers={peers} myId={session.transport.clientId} isHost={S.isHost} />
+            </section>
+            <section className="panel p-4">
+              <h2 className="mb-3 font-bold flex items-center justify-between">
+                <span>Alternative: Direct video link</span>
+                <span className="text-xs font-normal text-paper/50">MP4 / HLS Stream</span>
+              </h2>
+              <SourceForm canControl={S.canControl} onLoad={loadSource} onLocal={loadLocalAsSource} />
+            </section>
+          </div>
         </main>
 
         {sideVisible && !isFs && (
@@ -270,14 +379,17 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
               ref={tablistRef}
               role="tablist"
               aria-label="Room navigation"
+              onKeyDown={handleTabKeyDown}
               className="flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-white/10 p-2 scroll-smooth scrollbar-thin [overflow-scrolling:touch]"
             >
               {tabs.map(([id, label, icon, badge]) => (
                 <button
                   key={id}
+                  id={`room-tab-${id}`}
                   ref={(el) => { tabRefs.current[id] = el; }}
                   role="tab"
                   aria-selected={tab === id}
+                  aria-controls={`room-tabpanel-${id}`}
                   tabIndex={tab === id ? 0 : -1}
                   onClick={() => setTab(id)}
                   className={`relative flex flex-shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap transition focus-visible:outline-2 focus-visible:outline-lantern-400 ${
@@ -294,13 +406,18 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
                 </button>
               ))}
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto">
+            <div
+              role="tabpanel"
+              id={`room-tabpanel-${tab}`}
+              aria-labelledby={`room-tab-${tab}`}
+              className="min-h-0 flex-1 overflow-y-auto"
+            >
               {tab === 'chat' && <Chat messages={chat.messages} myClientId={session.transport.clientId} typingNames={chat.typingNames} onSend={chat.send} onTyping={chat.notifyTyping} disabled={!connected} />}
-              {tab === 'list' && <WatchlistPanel items={store.watch} error={store.error} onAdd={store.addWatch} onUpdate={store.updateWatch} onRemove={store.removeWatch} />}
+              {tab === 'list' && <WatchlistPanel items={store.watch} error={store.watchError} onAdd={store.addWatch} onUpdate={store.updateWatch} onRemove={store.removeWatch} />}
               {tab === 'moments' && (
                 <MomentsPanel
                   items={store.moments}
-                  error={store.error}
+                  error={store.momentsError}
                   canSeek={S.canControl}
                   hasVideo={!!S.source}
                   onSave={async (note) => {
@@ -319,10 +436,10 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
                   onRemove={store.removeMoment}
                 />
               )}
-              {tab === 'ema' && <EmaPanel items={store.emaList} currentUserId={session.userId} authorNickname={profile.nickname} isDemo={!liveConfigured} error={store.error} roomId={roomId} diagnostics={store.emaDiagnostics} onReload={store.reload} onAdd={store.addEma} onRemove={store.removeEma} />}
-              {tab === 'games' && <GamesPanel session={session} roomId={roomId} userId={session.userId} nickname={profile.nickname} avatar={profile.avatar} isHost={S.isHost} />}
+              {tab === 'ema' && <EmaPanel items={store.emaList} currentUserId={session.userId} authorNickname={profile.nickname} isDemo={!liveConfigured} error={store.emaError} onReload={store.reload} onAdd={store.addEma} onRemove={store.removeEma} />}
+              {tab === 'games' && <GamesPanel session={session} roomId={roomId} userId={session.userId} nickname={profile.nickname} avatar={profile.avatar} isHost={S.isHost} peers={peers} />}
               {tab === 'room' && <RoomPanel inviteUrl={inviteUrl} peers={peers} myClientId={session.transport.clientId} hostId={S.room.hostId} isHost={S.isHost} hostOnly={S.hostOnly} prefs={prefs}
-                expiresAt={S.room.expiresAt} maxParticipants={S.room.maxParticipants} demo={!liveConfigured} onHostOnly={S.setHostOnly} onTransfer={(p) => void S.transferHost(p)} onPrefs={setPrefs}
+                expiresAt={S.room.expiresAt} maxParticipants={S.room.maxParticipants} demo={!liveConfigured} onHostOnly={S.setHostOnly} onTransfer={(p) => S.transferHost(p)} onPrefs={setPrefs}
                 onCountdown={startCountdown} canCountdown={S.canControl && !!S.source} onLeave={() => nav('/')} />}
             </div>
           </aside>

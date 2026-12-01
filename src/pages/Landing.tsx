@@ -45,13 +45,13 @@ function Hero() {
 const STEPS = [
   { t: 'Create a room', d: 'Pick a nickname and an avatar. You get a private link with a long, unguessable ID.' },
   { t: 'Send the link', d: 'Friends open it, choose a nickname and join. Rooms hold up to six people and expire after 24 hours.' },
-  { t: 'Press play together', d: 'Paste an MP4 or HLS link, or each pick the same local file. Play, pause and seeking stay in step.' }
+  { t: 'Share or press play', d: 'Share an anime browser tab or window live with audio, or load a direct MP4 or HLS stream to watch in sync.' }
 ];
 const FEATURES = [
-  { i: Film, t: 'Synced playback', d: 'Play, pause, seek and late-join catch-up, with gentle drift correction.' },
+  { i: MonitorUp, t: 'Live screen share, voice & cam', d: 'Share an anime tab or window with live audio, plus optional voice chat and webcam bubbles.' },
+  { i: Film, t: 'Synced MP4 & HLS playback', d: 'Play, pause, seek and late-join catch-up with gentle drift correction when using direct video URLs.' },
   { i: MessagesSquare, t: 'Chat that follows you into fullscreen', d: 'Messages pop up over the video so you never miss a reply.' },
   { i: Sparkles, t: 'Reactions with feeling', d: 'Floating emoji, plus special scenes for 😭 👑 🔥 🎉 💀 ❤️.' },
-  { i: MonitorUp, t: 'Screen, voice and webcam', d: 'Optional peer-to-peer modules that never touch the synced player.' },
   { i: Users, t: 'Shared watchlist & moments', d: 'Track what you plan to watch and bookmark timestamps worth rewatching.' }
 ];
 

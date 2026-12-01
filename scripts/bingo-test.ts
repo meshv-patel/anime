@@ -119,11 +119,35 @@ try {
 }
 check('Unauthorized modification of another player’s competitive board is rejected', markRejected);
 
-// 6. Reset Behavior
-console.log('\n6. Testing Game Reset Behavior');
+// 6. Completed Game Persistence & Reset Behavior
+console.log('\n6. Testing Completed Game Persistence & Reset Behavior');
+const winMarks = [0, 1, 2, 3, 4];
+for (const sq of winMarks) {
+  await store.markBingoSquare(compGame.id, p1Board.id, sq, 'user-1');
+}
+const completedGame = await store.claimBingoWin(compGame.id, p1Board.id, 'user-1', 'Tanjiro');
+check('Claimed Bingo win transitions game status to completed with winner nickname', completedGame.status === 'completed' && completedGame.winnerId === 'user-1' && completedGame.winnerNickname === 'Tanjiro');
+
+const activeAfterWin = await store.getBingoGame(roomId);
+check('Completed game stays loaded before host resets round', activeAfterWin?.id === compGame.id && activeAfterWin.status === 'completed');
+
 await store.resetBingoGame(compGame.id, roomId);
 const activeGameAfterReset = await store.getBingoGame(roomId);
 check('Reset game is no longer active', activeGameAfterReset === null);
+
+// Host starting another game after completion replaces the previous round cleanly
+const nextRound = await store.createBingoGame(roomId, 'cooperative', 'romance', generateBingoTropes('romance', 'seed-next'), 'seed-next', 'user-1');
+const loadedNext = await store.getBingoGame(roomId);
+check('Host starting a new round after completion loads the newer active game', loadedNext?.id === nextRound.game.id && loadedNext.status === 'active');
+
+// Claiming win with synthetic placeholder ('Player' or 'A participant') must not cache placeholder nickname
+const anonComp = await store.createBingoGame(roomId, 'competitive', 'all', card1, 'seed-anon', 'user-anon');
+const anonBoard = await store.joinBingoBoard(anonComp.game.id, roomId, 'user-anon', generateBingoTropes('all', 'seed-anon-b'));
+for (const sq of winMarks) {
+  await store.markBingoSquare(anonComp.game.id, anonBoard.id, sq, 'user-anon');
+}
+const anonCompleted = await store.claimBingoWin(anonComp.game.id, anonBoard.id, 'user-anon', 'Player');
+check('claimBingoWin omits synthetic placeholder Player from persisted winnerNickname', anonCompleted.winnerNickname === undefined);
 
 console.log(failed ? `\n${failed} Bingo test(s) FAILED` : '\nAll Anime Bingo tests PASSED!');
 process.exit(failed ? 1 : 0);

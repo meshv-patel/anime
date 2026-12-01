@@ -34,14 +34,38 @@ export function setHostKeyPair(roomId: string, kp: HostKeyPair): void {
   }
 }
 
-export async function clearHostKeyPair(roomId: string): Promise<void> {
-  try {
-    sessionStorage.removeItem(`at_host_kp_${roomId}`);
-    sessionStorage.removeItem(`at_host_token_${roomId}`);
-    await hostKeyStore.clearKey(roomId);
-  } catch {
-    /* ignore */
+export async function resolveExpectedHostPublicKey(
+  roomId: string,
+  fallbackHostPubkey?: string | null
+): Promise<string | null> {
+  const handle = await getHostKeyHandle(roomId);
+  if (handle?.publicKeyStr?.trim()) return handle.publicKeyStr.trim();
+  const legacy = getHostKeyPair(roomId);
+  if (legacy?.publicKeyStr?.trim()) return legacy.publicKeyStr.trim();
+  const fallback = fallbackHostPubkey?.trim();
+  return fallback || null;
+}
+
+export async function clearHostKeyPair(roomId: string, expectedPublicKeyStr?: string): Promise<boolean> {
+  const expected = expectedPublicKeyStr?.trim();
+  if (!expected) {
+    console.warn('[security] Skipping host key cleanup because expected public key identity could not be established', { roomId });
+    return false;
   }
+
+  let cleared = false;
+  const existing = getHostKeyPair(roomId);
+  if (existing?.publicKeyStr === expected) {
+    try {
+      sessionStorage.removeItem(`at_host_kp_${roomId}`);
+      sessionStorage.removeItem(`at_host_token_${roomId}`);
+      cleared = true;
+    } catch {
+      /* ignore sessionStorage restrictions */
+    }
+  }
+  const storeCleared = await hostKeyStore.clearKey(roomId, expected);
+  return cleared || storeCleared;
 }
 
 export function getHostToken(roomId: string): string | null {
@@ -53,7 +77,11 @@ export function setHostToken(roomId: string, token: string): void {
 }
 
 export async function clearHostToken(roomId: string): Promise<void> {
-  await clearHostKeyPair(roomId);
+  try { sessionStorage.removeItem(`at_host_token_${roomId}`); } catch { /* ignore */ }
+  const expected = await resolveExpectedHostPublicKey(roomId);
+  if (expected) {
+    await clearHostKeyPair(roomId, expected);
+  }
 }
 
 export async function ensureUser(): Promise<string> {
@@ -142,6 +170,7 @@ export async function transferHost(id: string, newUserId: string): Promise<RoomI
   const current = rooms[id];
   const userId = await ensureUser();
   if (!current || current.hostId !== userId) throw new Error('Only the host can transfer hosting');
+  const expectedPub = await resolveExpectedHostPublicKey(id, current.hostPubkey);
   rooms[id] = {
     ...current,
     hostId: newUserId,
@@ -150,8 +179,13 @@ export async function transferHost(id: string, newUserId: string): Promise<RoomI
     hostSeq: 0
   };
   writeJson('at_demo_rooms', rooms);
-  await hostKeyStore.clearKey(id);
-  clearHostKeyPair(id);
+  if (expectedPub) {
+    try {
+      await clearHostKeyPair(id, expectedPub);
+    } catch (e) {
+      console.warn('[security] Host key cleanup after demo transfer failed', e);
+    }
+  }
   return rooms[id];
 }
 
