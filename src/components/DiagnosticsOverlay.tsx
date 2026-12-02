@@ -1,17 +1,132 @@
 import { useEffect, useState, useRef } from 'react';
-import { Activity, Check, Copy, RefreshCw, Shield, Wifi, X, Scroll, Monitor, Video, Mic, Volume2 } from 'lucide-react';
+import { Activity, Check, Copy, RefreshCw, Shield, Wifi, X, Scroll, Monitor, Video, Mic, Volume2, Gauge } from 'lucide-react';
 import { env, liveConfigured } from '../lib/env';
 
 interface DiagnosticsOverlayProps {
   isOpen: boolean;
   onClose: () => void;
   getDiagnostics: () => Promise<any>;
+  initialData?: any;
 }
 
-export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: DiagnosticsOverlayProps) {
-  const [data, setData] = useState<any>(null);
+export interface MainThreadFramePacingSample {
+  fps: number;
+  avgFrameMs: number;
+  maxFrameMs: number;
+  slowFramesOver34ms: number;
+  longStallsOver50ms: number;
+  frames: number;
+  windowMs: number;
+  updatedAt: number;
+}
+
+export interface FramePacingMonitorOptions {
+  requestFrame: (cb: (ts: number) => void) => number;
+  cancelFrame: (id: number) => void;
+  now?: () => number;
+  windowMs?: number;
+  onSample: (sample: MainThreadFramePacingSample) => void;
+}
+
+/**
+ * Measure UI main-thread requestAnimationFrame cadence strictly while diagnostics is open.
+ * Aggregates inside local variables and invokes onSample at most once per windowMs.
+ */
+export function startMainThreadFramePacingMonitor(opts: FramePacingMonitorOptions) {
+  const getNow = opts.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
+  const windowMs = opts.windowMs ?? 1000;
+  let stopped = false;
+  let rafId: number | null = null;
+  let lastFrameTs: number | null = null;
+  let windowStartTs: number | null = null;
+  let frames = 0;
+  let totalFrameMs = 0;
+  let maxFrameMs = 0;
+  let slowFramesOver34ms = 0;
+  let longStallsOver50ms = 0;
+
+  const resetWindow = (ts: number) => {
+    windowStartTs = ts;
+    frames = 0;
+    totalFrameMs = 0;
+    maxFrameMs = 0;
+    slowFramesOver34ms = 0;
+    longStallsOver50ms = 0;
+  };
+
+  const tick = (rawTs: number) => {
+    if (stopped) return;
+    const ts = typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : getNow();
+    if (lastFrameTs === null || windowStartTs === null) {
+      lastFrameTs = ts;
+      resetWindow(ts);
+    } else {
+      const dt = Math.max(0, ts - lastFrameTs);
+      lastFrameTs = ts;
+      frames++;
+      totalFrameMs += dt;
+      if (dt > maxFrameMs) maxFrameMs = dt;
+      if (dt > 34) slowFramesOver34ms++;
+      if (dt > 50) longStallsOver50ms++;
+
+      const elapsed = ts - windowStartTs;
+      if (elapsed >= windowMs && frames > 0) {
+        opts.onSample({
+          fps: Number(((frames / elapsed) * 1000).toFixed(1)),
+          avgFrameMs: Number((totalFrameMs / frames).toFixed(1)),
+          maxFrameMs: Number(maxFrameMs.toFixed(1)),
+          slowFramesOver34ms,
+          longStallsOver50ms,
+          frames,
+          windowMs: Math.round(elapsed),
+          updatedAt: Date.now()
+        });
+        resetWindow(ts);
+      }
+    }
+    if (!stopped) {
+      rafId = opts.requestFrame(tick);
+    }
+  };
+
+  rafId = opts.requestFrame(tick);
+
+  return {
+    isRunning: () => !stopped,
+    stop: () => {
+      stopped = true;
+      if (rafId !== null) {
+        opts.cancelFrame(rafId);
+        rafId = null;
+      }
+    }
+  };
+}
+
+const fmtNum = (val: unknown, suffix = ''): string => (
+  typeof val === 'number' && Number.isFinite(val) ? `${val}${suffix}` : 'N/A'
+);
+
+const fmtKb = (bytes: unknown): string => (
+  typeof bytes === 'number' && Number.isFinite(bytes) ? `${Math.round(bytes / 1024)} KB` : 'N/A'
+);
+
+const fmtQualityDeltas = (deltas: Record<string, number> | undefined): string => {
+  if (!deltas || typeof deltas !== 'object') return 'N/A';
+  const parts = Object.entries(deltas)
+    .filter(([, sec]) => typeof sec === 'number' && Number.isFinite(sec))
+    .map(([reason, sec]) => `${reason} ${sec.toFixed(2)}s`);
+  return parts.length > 0 ? parts.join(', ') : 'N/A';
+};
+
+export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics, initialData }: DiagnosticsOverlayProps) {
+  const [data, setData] = useState<any>(initialData ?? null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [pacingEnabled, setPacingEnabled] = useState(true);
+  const [framePacing, setFramePacing] = useState<MainThreadFramePacingSample | null>(null);
+
+  const rafSupported = typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function';
 
   // Keep a stable ref so polling interval is never torn down/recreated on parent renders
   const getDiagRef = useRef(getDiagnostics);
@@ -58,6 +173,23 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
   }, [isOpen]);
 
   useEffect(() => {
+    if (!isOpen || !pacingEnabled || typeof requestAnimationFrame !== 'function' || typeof cancelAnimationFrame !== 'function') {
+      setFramePacing(null);
+      return;
+    }
+    const monitor = startMainThreadFramePacingMonitor({
+      requestFrame: (cb) => requestAnimationFrame(cb),
+      cancelFrame: (id) => cancelAnimationFrame(id),
+      windowMs: 1000,
+      onSample: (sample) => setFramePacing(sample)
+    });
+    return () => {
+      monitor.stop();
+      setFramePacing(null);
+    };
+  }, [isOpen, pacingEnabled]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
         e.preventDefault();
@@ -75,6 +207,7 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
     if (!data) return;
     const sanitized = {
       ...data,
+      uiMainThreadFramePacing: framePacing,
       env: {
         liveConfigured,
         stunUrlsCount: env.stunUrls.length,
@@ -337,7 +470,7 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
                         <div>
                           <span className="text-paper/50 block">Total Bytes (Rx / Tx):</span>
                           <span className="text-paper">
-                            {p.bytesReceived ? `${Math.round(p.bytesReceived / 1024)} KB` : '0'} / {p.bytesSent ? `${Math.round(p.bytesSent / 1024)} KB` : '0'}
+                            {fmtKb(p.bytesReceived)} / {fmtKb(p.bytesSent)}
                           </span>
                         </div>
                       </div>
@@ -363,36 +496,102 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
                                 </span>
                               </div>
                               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-paper/70">
-                                <div><span className="text-paper/40">Resolution: </span>{v.frameWidth && v.frameHeight ? `${v.frameWidth}x${v.frameHeight} @ ${v.framesPerSecond ?? '—'}fps` : 'N/A'}</div>
-                                <div><span className="text-paper/40">Decoded / Dropped (Total): </span>{v.framesDecoded ?? 0} / {v.framesDropped ?? 0}</div>
+                                <div>
+                                  <span className="text-paper/40">Resolution: </span>
+                                  {v.frameWidth && v.frameHeight ? `${v.frameWidth}x${v.frameHeight}` : 'N/A'} @ {fmtNum(v.framesPerSecond, 'fps')}
+                                </div>
+                                <div><span className="text-paper/40">Decoded / Dropped (Total): </span>{fmtNum(v.framesDecoded)} / {fmtNum(v.framesDropped)}</div>
                                 <div><span className="text-paper/40">Drop Rate (Recent): </span>{v.frameDropRatioPct !== undefined ? `${v.frameDropRatioPct}% (${v.dropSamplingWindowMs ? `${(v.dropSamplingWindowMs / 1000).toFixed(1)}s window` : 'recent'})` : 'N/A'}</div>
                                 <div><span className="text-paper/40">Jitter: </span>{v.jitter !== undefined ? `${(v.jitter * 1000).toFixed(1)}ms` : 'N/A'} • Buf: {v.avgJitterBufferDelayMs !== undefined ? `${v.avgJitterBufferDelayMs}ms` : 'N/A'}</div>
-                                <div><span className="text-paper/40">Packets Loss: </span>{v.packetLossPct !== undefined ? `${v.packetLossPct}%` : `${v.packetsLost ?? 0} lost`}</div>
+                                <div><span className="text-paper/40">Packets Loss: </span>{v.packetLossPct !== undefined ? `${v.packetLossPct}%` : v.packetsLost !== undefined ? `${v.packetsLost} lost` : 'N/A'}</div>
                               </div>
                             </div>
                           ))}
 
                           {/* Outbound Video */}
-                          {outboundVideos.map((v: any, idx: number) => (
-                            <div key={`ov-${idx}-${v.ssrc || v.trackId}`} className="border border-white/5 bg-white/[0.02] p-2 rounded text-[10px] space-y-1">
-                              <div className="flex items-center justify-between text-paper/80">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-sky-400 font-bold">⬆ OUTBOUND</span>
-                                  {formatSourceBadge(v.source, 'video', true)}
-                                  {v.codec && <span className="text-paper/50">({v.codec})</span>}
+                          {outboundVideos.map((v: any, idx: number) => {
+                            const sp = v.senderParameters;
+                            const req = sp?.requested;
+                            const act = sp?.actual;
+                            const actEncs: any[] = Array.isArray(act?.encodings) ? act.encodings : [];
+                            return (
+                              <div key={`ov-${idx}-${v.ssrc || v.trackId}`} className="border border-white/5 bg-white/[0.02] p-2 rounded text-[10px] space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 text-paper/80">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-sky-400 font-bold">⬆ OUTBOUND</span>
+                                    {formatSourceBadge(v.source, 'video', true)}
+                                    {v.codec && <span className="text-paper/50">({v.codec})</span>}
+                                    <span className="text-paper/50">Enc: {v.encoderImplementation ?? 'N/A'}</span>
+                                  </div>
+                                  <span className="text-lantern-300 font-bold">
+                                    {v.bitrateKbps !== undefined ? `${v.bitrateKbps} kbps` : 'Actual N/A'} / Target: {v.targetBitrateKbps !== undefined ? `${v.targetBitrateKbps} kbps` : 'N/A'}
+                                  </span>
                                 </div>
-                                <span className="text-lantern-300 font-bold">
-                                  {v.bitrateKbps !== undefined ? `${v.bitrateKbps} kbps` : 'Bitrate N/A'}
-                                </span>
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-paper/70">
+                                  <div>
+                                    <span className="text-paper/40">Capture: </span>
+                                    {v.captureWidth && v.captureHeight ? `${v.captureWidth}x${v.captureHeight}` : 'N/A'} @ {fmtNum(v.captureFps, ' fps')}
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Encoded Output: </span>
+                                    {v.frameWidth && v.frameHeight ? `${v.frameWidth}x${v.frameHeight}` : 'N/A'} @ {v.encodedFps !== undefined ? `${v.encodedFps} fps` : v.framesPerSecond !== undefined ? `${v.framesPerSecond} rtp fps` : 'N/A'}
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Avg Encode Time: </span>
+                                    <span className={v.avgEncodeTimeMs !== undefined && v.avgEncodeTimeMs > 25 ? 'text-amber-300 font-bold' : ''}>
+                                      {v.avgEncodeTimeMs !== undefined ? `${v.avgEncodeTimeMs} ms/frame` : 'N/A'}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Quality Limitation: </span>
+                                    <span className={v.qualityLimitationReason && v.qualityLimitationReason !== 'none' ? 'text-amber-300 font-bold' : ''}>
+                                      {v.qualityLimitationReason ?? 'N/A'}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Limitation Δ: </span>
+                                    {fmtQualityDeltas(v.deltaQualityLimitationDurations)}
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Frames (Sent / Enc): </span>
+                                    {fmtNum(v.framesSent)} / {fmtNum(v.framesEncoded)}
+                                    {v.deltaFramesEncoded !== undefined ? ` (Δ ${v.deltaFramesEncoded})` : ''}
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Bytes Sent: </span>
+                                    {fmtKb(v.bytesSent)}
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Retrans / NACK / PLI: </span>
+                                    {v.retransmittedPacketsSent !== undefined ? `${v.retransmittedPacketsSent} pkts` : 'N/A'} ({fmtKb(v.retransmittedBytesSent)}) • {fmtNum(v.nackCount)}/{fmtNum(v.pliCount)}
+                                  </div>
+                                </div>
+                                <div className="rounded bg-white/[0.03] px-2 py-1 text-[10px] text-paper/70 flex flex-wrap gap-x-4 gap-y-0.5">
+                                  <div>
+                                    <span className="text-paper/40">Sender Requested: </span>
+                                    {req
+                                      ? `pref=${req.degradationPreference ?? 'N/A'}, maxBitrate=${req.maxBitrateKbps !== undefined ? `${req.maxBitrateKbps} kbps` : 'N/A'} (${req.setParametersStatus ?? 'none'}${req.setParametersError ? `: ${req.setParametersError}` : ''})`
+                                      : 'Default (no override)'}
+                                  </div>
+                                  <div>
+                                    <span className="text-paper/40">Actual Readback: </span>
+                                    {sp?.readbackStatus === 'available' ? (
+                                      <span>
+                                        pref={act?.degradationPreference ?? 'N/A'}
+                                        {actEncs.length > 0
+                                          ? `, ${actEncs.map((enc, eIdx) => `[#${eIdx} maxBitrate=${enc?.maxBitrateKbps !== undefined ? `${enc.maxBitrateKbps} kbps` : 'N/A'}, maxFps=${fmtNum(enc?.maxFramerate)}, scaleDown=${enc?.scaleResolutionDownBy !== undefined ? `${enc.scaleResolutionDownBy}x` : 'N/A'}, active=${enc?.active !== undefined ? String(enc.active) : 'N/A'}]`).join(' ')}`
+                                          : ', encodings=N/A'}
+                                      </span>
+                                    ) : sp?.readbackStatus === 'failed' ? (
+                                      <span className="text-rose-300">Failed ({sp.readbackError ?? 'error'})</span>
+                                    ) : (
+                                      <span className="text-paper/50">Unavailable{sp?.readbackError ? ` (${sp.readbackError})` : ''}</span>
+                                    )}
+                                  </div>
+                                </div>
                               </div>
-                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-paper/70">
-                                <div><span className="text-paper/40">Resolution: </span>{v.frameWidth && v.frameHeight ? `${v.frameWidth}x${v.frameHeight} @ ${v.framesPerSecond ?? '—'}fps` : 'N/A'}</div>
-                                <div><span className="text-paper/40">Frames Sent: </span>{v.framesSent ?? 0} (enc: {v.framesEncoded ?? 0})</div>
-                                <div><span className="text-paper/40">Quality Limitation: </span><span className={v.qualityLimitationReason && v.qualityLimitationReason !== 'none' ? 'text-amber-300 font-bold' : ''}>{v.qualityLimitationReason ?? 'none'}</span></div>
-                                <div><span className="text-paper/40">Retransmitted: </span>{v.retransmittedPacketsSent ?? 0} pkts</div>
-                              </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
 
@@ -428,7 +627,7 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
                                 </span>
                               </div>
                               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-paper/70">
-                                <div><span className="text-paper/40">Packets Rcvd / Lost: </span>{a.packetsReceived ?? 0} / {a.packetsLost ?? 0} {a.packetLossPct !== undefined ? `(${a.packetLossPct}%)` : ''}</div>
+                                <div><span className="text-paper/40">Packets Rcvd / Lost: </span>{fmtNum(a.packetsReceived)} / {fmtNum(a.packetsLost)} {a.packetLossPct !== undefined ? `(${a.packetLossPct}%)` : ''}</div>
                                 <div><span className="text-paper/40">Jitter: </span>{a.jitter !== undefined ? `${(a.jitter * 1000).toFixed(1)}ms` : 'N/A'} • Buf: {a.avgJitterBufferDelayMs !== undefined ? `${a.avgJitterBufferDelayMs}ms` : 'N/A'}</div>
                                 <div>
                                   <span className="text-paper/40">Concealment: </span>
@@ -468,8 +667,8 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
                                 </span>
                               </div>
                               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-paper/70">
-                                <div><span className="text-paper/40">Packets Sent: </span>{a.packetsSent ?? 0}</div>
-                                <div><span className="text-paper/40">Retransmitted: </span>{a.retransmittedPacketsSent ?? 0} pkts</div>
+                                <div><span className="text-paper/40">Packets Sent: </span>{fmtNum(a.packetsSent)}</div>
+                                <div><span className="text-paper/40">Retransmitted: </span>{a.retransmittedPacketsSent !== undefined ? `${a.retransmittedPacketsSent} pkts` : 'N/A'}</div>
                                 <div><span className="text-paper/40">Target Bitrate: </span>{a.targetBitrateKbps !== undefined ? `${a.targetBitrateKbps} kbps` : 'N/A'}</div>
                                 <div><span className="text-paper/40">Audio Level: </span>{a.audioLevel !== undefined ? `${Math.round(a.audioLevel * 100)}%` : 'N/A'}</div>
                               </div>
@@ -484,14 +683,58 @@ export function DiagnosticsOverlay({ isOpen, onClose, getDiagnostics }: Diagnost
             )}
           </div>
 
-          {/* Section 4: Metric Interpretation Reference */}
+          {/* Section 4: UI Main-Thread Frame Pacing (Overlay Open Only) */}
+          <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 font-bold text-paper">
+                <Gauge size={14} className="text-sakura-300" />
+                UI Main-Thread Frame Pacing (Overlay Open Only)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPacingEnabled((prev) => !prev)}
+                className="btn-ghost px-2 py-0.5 text-[11px]"
+              >
+                {pacingEnabled ? 'Pause Pacing' : 'Resume Pacing'}
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs font-mono">
+              <div>
+                <span className="text-paper/50 block">UI rAF Cadence:</span>
+                <span className="font-bold text-paper">
+                  {!pacingEnabled ? 'Paused' : !rafSupported ? 'N/A' : framePacing ? `${framePacing.fps} fps` : 'Sampling…'}
+                </span>
+              </div>
+              <div>
+                <span className="text-paper/50 block">Avg / Max Frame Gap:</span>
+                <span className={`font-bold ${framePacing && framePacing.maxFrameMs > 50 ? 'text-amber-300' : 'text-paper'}`}>
+                  {framePacing ? `${framePacing.avgFrameMs}ms / ${framePacing.maxFrameMs}ms` : 'N/A'}
+                </span>
+              </div>
+              <div>
+                <span className="text-paper/50 block">Slow Frames (&gt;34ms):</span>
+                <span className="font-bold text-paper">{framePacing ? framePacing.slowFramesOver34ms : 'N/A'}</span>
+              </div>
+              <div>
+                <span className="text-paper/50 block">Long Stalls (&gt;50ms):</span>
+                <span className={`font-bold ${framePacing && framePacing.longStallsOver50ms > 0 ? 'text-amber-300' : 'text-paper'}`}>
+                  {framePacing ? framePacing.longStallsOver50ms : 'N/A'}
+                </span>
+              </div>
+            </div>
+            <p className="mt-1.5 text-[10px] text-paper/50">
+              Measures only browser main-thread animation callbacks while this panel is open — not total host CPU, macOS WindowServer, or GPU utilization.
+            </p>
+          </div>
+
+          {/* Section 5: Metric Interpretation Reference */}
           <div className="rounded-xl border border-white/5 bg-white/[0.02] p-2.5 text-[10px] text-paper/60 space-y-1">
             <span className="font-bold text-paper/80 block">Metric Interpretation Reference:</span>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5">
-              <p>• <span className="text-paper/80 font-semibold">Sampled Bitrate:</span> Measured throughput over the recent 2-second interval (8 × Δbytes / Δt).</p>
-              <p>• <span className="text-paper/80 font-semibold">Jitter Buffer:</span> Dynamic receive buffer delay absorbing inter-packet arrival jitter.</p>
-              <p>• <span className="text-paper/80 font-semibold">Loss / Drop %:</span> Calculated strictly from consecutive counter deltas, never lifetime averages.</p>
-              <p>• <span className="text-paper/80 font-semibold">N/A:</span> Metric omitted by the current browser/OS WebRTC implementation.</p>
+              <p>• <span className="text-paper/80 font-semibold">Sampled / Encoded Rates:</span> Measured over recent 2s intervals from counter deltas; counter resets yield N/A.</p>
+              <p>• <span className="text-paper/80 font-semibold">Quality Limitation &apos;cpu&apos;:</span> Reflects per-sender WebRTC encoder latency budget, not host-wide CPU usage.</p>
+              <p>• <span className="text-paper/80 font-semibold">Capture vs Encoded FPS:</span> Falling capture FPS suggests source/OS starvation; rising encode ms/frame indicates encoder load.</p>
+              <p>• <span className="text-paper/80 font-semibold">N/A:</span> Metric unavailable or omitted by the current browser/OS WebRTC implementation.</p>
             </div>
           </div>
 

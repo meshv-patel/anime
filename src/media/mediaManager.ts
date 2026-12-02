@@ -50,25 +50,64 @@ export interface InboundVideoDiagnostic {
   dropSamplingWindowMs?: number;
 }
 
+export interface SenderEncodingDiagnostic {
+  maxBitrate?: number;
+  maxBitrateKbps?: number;
+  maxFramerate?: number;
+  scaleResolutionDownBy?: number;
+  active?: boolean;
+}
+
+export interface RequestedSenderParameters {
+  degradationPreference?: string;
+  maxBitrate?: number;
+  maxBitrateKbps?: number;
+  setParametersStatus?: 'none' | 'pending' | 'applied' | 'rejected' | 'unsupported';
+  setParametersError?: string;
+}
+
+export interface SenderParametersDiagnostic {
+  requested?: RequestedSenderParameters;
+  readbackStatus: 'available' | 'unavailable' | 'failed';
+  readbackError?: string;
+  actual?: {
+    degradationPreference?: string;
+    encodings: SenderEncodingDiagnostic[];
+  };
+}
+
 export interface OutboundVideoDiagnostic {
   trackId?: string;
   source: MediaSourceLabel;
   ssrc?: number;
+  active?: boolean;
   bytesSent?: number;
   bitrateKbps?: number;
+  targetBitrateKbps?: number;
   framesEncoded?: number;
   framesSent?: number;
+  deltaFramesEncoded?: number;
+  deltaFramesSent?: number;
+  encodedFps?: number;
   frameWidth?: number;
   frameHeight?: number;
   framesPerSecond?: number;
+  captureWidth?: number;
+  captureHeight?: number;
+  captureFps?: number;
   qualityLimitationReason?: string;
   qualityLimitationDurations?: Record<string, number>;
+  deltaQualityLimitationDurations?: Record<string, number>;
+  totalEncodeTime?: number;
+  deltaTotalEncodeTime?: number;
+  avgEncodeTimeMs?: number;
   retransmittedBytesSent?: number;
   retransmittedPacketsSent?: number;
   nackCount?: number;
   pliCount?: number;
   codec?: string;
   encoderImplementation?: string;
+  senderParameters?: SenderParametersDiagnostic;
 }
 
 export interface InboundAudioDiagnostic {
@@ -165,12 +204,17 @@ export interface TrackSender {
   trackId: string;
   kind: MediaKind;
   mediaType: 'audio' | 'video';
+  requestedParams?: RequestedSenderParameters;
 }
 
 interface PeerState {
   pc: RTCPeerConnection; polite: boolean; makingOffer: boolean; ignoreOffer: boolean;
   senders: Map<MediaKind, TrackSender[]>;
   candidateQueue: RTCIceCandidateInit[];
+  retiredTrackIds: Set<string>;
+  retiredSsrcs: Set<number>;
+  retiredMediaTypes: Set<'audio' | 'video'>;
+  ssrcTrackMap: Map<number, { trackId?: string; mediaKind?: MediaKind; mediaType: 'audio' | 'video' }>;
 }
 
 export interface RtpSampleRecord {
@@ -180,6 +224,7 @@ export interface RtpSampleRecord {
   mediaType?: 'audio' | 'video';
   mediaKind?: MediaKind;
   trackId?: string;
+  ssrc?: number;
   bytes?: number;
   packets?: number;
   packetsLost?: number;
@@ -193,11 +238,56 @@ export interface RtpSampleRecord {
   totalSamplesDuration?: number;
   concealedSamples?: number;
   totalDecodeTime?: number;
+  totalEncodeTime?: number;
+  qualityLimitationDurations?: Record<string, number>;
   audioEnergy?: number;
 }
 
-const num = (v: any): number | undefined => typeof v === 'number' && !Number.isNaN(v) ? v : undefined;
+const num = (v: any): number | undefined => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+const nonNegNum = (v: any): number | undefined => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
 const str = (v: any): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
+function validSampleWindowMs(curTs: number, prev: RtpSampleRecord | undefined): number | undefined {
+  if (!prev) return undefined;
+  const deltaMs = curTs - prev.timestamp;
+  if (!Number.isFinite(deltaMs) || deltaMs < 200 || deltaMs > 10000) return undefined;
+  return deltaMs;
+}
+
+function computeNonNegDelta(cur: number | undefined, prevVal: number | undefined): number | undefined {
+  if (cur === undefined || prevVal === undefined) return undefined;
+  if (!Number.isFinite(cur) || !Number.isFinite(prevVal) || cur < 0 || prevVal < 0) return undefined;
+  const delta = cur - prevVal;
+  if (!Number.isFinite(delta) || delta < 0) return undefined;
+  return delta;
+}
+
+function parseQualityLimitationDurations(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const parsed: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const clean = nonNegNum(val);
+    if (clean !== undefined) parsed[key] = clean;
+  }
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
+function computeQualityLimitationDeltas(
+  cur: Record<string, number> | undefined,
+  prev: Record<string, number> | undefined,
+  deltaMs: number | undefined
+): Record<string, number> | undefined {
+  if (!cur || !prev || deltaMs === undefined) return undefined;
+  const deltas: Record<string, number> = {};
+  for (const [key, curVal] of Object.entries(cur)) {
+    const prevVal = prev[key];
+    if (prevVal === undefined) continue;
+    const d = computeNonNegDelta(curVal, prevVal);
+    if (d === undefined) return undefined; // Counter reset or invalid value invalidates the delta snapshot
+    deltas[key] = Number(d.toFixed(3));
+  }
+  return Object.keys(deltas).length > 0 ? deltas : undefined;
+}
 
 function computeBitrateKbps(
   curBytes: number | undefined,
@@ -205,10 +295,10 @@ function computeBitrateKbps(
   prev: RtpSampleRecord | undefined
 ): number | undefined {
   if (curBytes === undefined || !prev || prev.bytes === undefined) return undefined;
-  const deltaMs = curTs - prev.timestamp;
-  if (!Number.isFinite(deltaMs) || deltaMs < 200 || deltaMs > 10000) return undefined;
-  const deltaBytes = curBytes - prev.bytes;
-  if (deltaBytes < 0) return undefined; // Counter reset or renegotiation
+  const deltaMs = validSampleWindowMs(curTs, prev);
+  if (deltaMs === undefined) return undefined;
+  const deltaBytes = computeNonNegDelta(curBytes, prev.bytes);
+  if (deltaBytes === undefined) return undefined; // Counter reset or renegotiation
   return Math.round(((deltaBytes * 8) / (deltaMs / 1000)) / 1000);
 }
 
@@ -278,20 +368,39 @@ function formatCodecInfo(codecId: string | undefined, codecMap: Map<string, any>
   return parts.join(' • ');
 }
 
+function findMediaSourceReport(report: any, getReport: (id: string) => any): any | undefined {
+  const mediaSourceId = str(report?.mediaSourceId);
+  if (!mediaSourceId) return undefined;
+  const ms = getReport(mediaSourceId);
+  if (!ms || (ms.type && ms.type !== 'media-source')) return undefined;
+  return ms;
+}
+
+function resolveOutboundTrackId(report: any, mediaSource?: any): string | undefined {
+  return str(report?.trackIdentifier)
+    ?? str(report?.trackId)
+    ?? str(mediaSource?.trackIdentifier)
+    ?? str(mediaSource?.trackId);
+}
+
+function mapMediaKindToLabel(mediaKind: MediaKind, mediaType: 'audio' | 'video'): MediaSourceLabel {
+  if (mediaKind === 'screen') return mediaType === 'audio' ? 'screen-audio' : 'screen';
+  if (mediaKind === 'mic') return 'mic';
+  if (mediaKind === 'cam') return 'cam';
+  return 'unknown';
+}
+
 function classifyOutboundSource(
   report: any,
   kind: 'audio' | 'video',
-  st: PeerState
+  st: PeerState,
+  resolvedTrackId?: string
 ): MediaSourceLabel {
-  const tid = report.trackIdentifier ?? report.trackId;
+  const tid = resolvedTrackId ?? resolveOutboundTrackId(report);
   for (const [mediaKind, senders] of st.senders.entries()) {
     for (const ts of senders) {
-      if ((tid && ts.trackId === tid) || (ts.sender && (ts.sender as any).track?.id === tid)) {
-        if (mediaKind === 'screen') {
-          return ts.mediaType === 'audio' ? 'screen-audio' : 'screen';
-        }
-        if (mediaKind === 'mic') return 'mic';
-        if (mediaKind === 'cam') return 'cam';
+      if (tid && (ts.trackId === tid || (ts.sender && (ts.sender as any).track?.id === tid))) {
+        return mapMediaKindToLabel(mediaKind, ts.mediaType);
       }
     }
   }
@@ -303,11 +412,237 @@ function classifyOutboundSource(
   }
   if (matchingSenders.length === 1) {
     const s = matchingSenders[0];
-    if (s.mediaKind === 'screen') return s.mediaType === 'audio' ? 'screen-audio' : 'screen';
-    if (s.mediaKind === 'mic') return 'mic';
-    if (s.mediaKind === 'cam') return 'cam';
+    return mapMediaKindToLabel(s.mediaKind, s.mediaType);
   }
   return 'unknown';
+}
+
+interface ActiveOutboundIdentity {
+  activeTrackIds: Set<string>;
+  activeSendersOfType: TrackSender[];
+  hasPcSenders: boolean;
+  activePcSendersOfType: any[];
+}
+
+function collectActiveOutboundIdentity(
+  st: PeerState,
+  mediaType: 'audio' | 'video',
+  localStreams: Partial<Record<MediaKind, MediaStream>>
+): ActiveOutboundIdentity {
+  const activeTrackIds = new Set<string>();
+  const activeSendersOfType: TrackSender[] = [];
+
+  for (const senders of st.senders.values()) {
+    for (const ts of senders) {
+      if (ts.mediaType !== mediaType) continue;
+      const trackState = (ts.sender as any)?.track?.readyState;
+      if (trackState === 'ended') continue;
+      activeSendersOfType.push(ts);
+      if (ts.trackId) activeTrackIds.add(ts.trackId);
+      const senderTrackId = str((ts.sender as any)?.track?.id);
+      if (senderTrackId) activeTrackIds.add(senderTrackId);
+    }
+  }
+
+  let hasPcSenders = false;
+  const activePcSendersOfType: any[] = [];
+  if (typeof (st.pc as any)?.getSenders === 'function') {
+    hasPcSenders = true;
+    try {
+      const pcSenders = (st.pc as any).getSenders() || [];
+      for (const s of pcSenders) {
+        if (!s?.track) continue;
+        if (s.track.kind === mediaType && s.track.readyState !== 'ended') {
+          activePcSendersOfType.push(s);
+          if (str(s.track.id)) activeTrackIds.add(s.track.id);
+        }
+      }
+    } catch {
+      // Ignore getSenders() error on transitional PeerConnection states
+    }
+  }
+
+  // Also include local live tracks matching mediaType
+  for (const stream of Object.values(localStreams)) {
+    if (!stream) continue;
+    const tracks = mediaType === 'video' ? stream.getVideoTracks() : stream.getAudioTracks();
+    for (const t of tracks) {
+      if (t.readyState !== 'ended' && str(t.id)) {
+        activeTrackIds.add(t.id);
+      }
+    }
+  }
+
+  return { activeTrackIds, activeSendersOfType, hasPcSenders, activePcSendersOfType };
+}
+
+function isStaleOutboundReport(
+  report: any,
+  resolvedTrackId: string | undefined,
+  curSsrc: number | undefined,
+  st: PeerState,
+  identity: ActiveOutboundIdentity,
+  mediaType: 'audio' | 'video'
+): boolean {
+  if (report?.active === false) return true;
+
+  if (resolvedTrackId) {
+    if (identity.activeTrackIds.has(resolvedTrackId)) {
+      if (curSsrc !== undefined) st.retiredSsrcs.delete(curSsrc);
+      return false;
+    }
+    if (st.retiredTrackIds.has(resolvedTrackId)) return true;
+    if (identity.activeSendersOfType.length > 0 || identity.hasPcSenders || st.retiredMediaTypes.has(mediaType)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Optional track identifiers omitted: only filter when reliably known stale
+  if (curSsrc !== undefined && st.retiredSsrcs.has(curSsrc)) return true;
+  if (identity.hasPcSenders && identity.activePcSendersOfType.length === 0 && identity.activeSendersOfType.length === 0) {
+    return true;
+  }
+  if (st.retiredMediaTypes.has(mediaType) && identity.activeSendersOfType.length === 0) {
+    return true;
+  }
+  return false;
+}
+
+function shouldRetireOutboundSsrc(
+  resolvedTrackId: string | undefined,
+  prevSample: RtpSampleRecord | undefined,
+  knownSsrcMeta: { trackId?: string; mediaKind?: MediaKind; mediaType: 'audio' | 'video' } | undefined,
+  st: PeerState,
+  identity: ActiveOutboundIdentity,
+  mediaType: 'audio' | 'video'
+): boolean {
+  const effectiveTrackId = resolvedTrackId ?? prevSample?.trackId ?? knownSsrcMeta?.trackId;
+  if (effectiveTrackId) {
+    // Transient active:false on a live track must never permanently retire its SSRC
+    if (identity.activeTrackIds.has(effectiveTrackId)) return false;
+    if (st.retiredTrackIds.has(effectiveTrackId)) return true;
+    return identity.activeSendersOfType.length > 0 || identity.hasPcSenders || st.retiredMediaTypes.has(mediaType);
+  }
+  if (identity.hasPcSenders && identity.activePcSendersOfType.length === 0 && identity.activeSendersOfType.length === 0) {
+    return true;
+  }
+  if (st.retiredMediaTypes.has(mediaType) && identity.activeSendersOfType.length === 0) {
+    return true;
+  }
+  return false;
+}
+
+function findMatchingVideoSender(
+  st: PeerState,
+  source: MediaSourceLabel,
+  resolvedTrackId?: string
+): { ts?: TrackSender; sender?: RTCRtpSender; ambiguous?: boolean } {
+  for (const senders of st.senders.values()) {
+    for (const ts of senders) {
+      if (ts.mediaType !== 'video') continue;
+      if (resolvedTrackId && (ts.trackId === resolvedTrackId || (ts.sender as any)?.track?.id === resolvedTrackId)) {
+        return { ts, sender: ts.sender };
+      }
+    }
+  }
+  if (source === 'screen' || source === 'cam') {
+    const bySource = (st.senders.get(source) ?? []).filter((ts) => ts.mediaType === 'video');
+    if (bySource.length === 1) {
+      return { ts: bySource[0], sender: bySource[0].sender };
+    }
+  }
+  const allVideo: TrackSender[] = [];
+  for (const senders of st.senders.values()) {
+    for (const ts of senders) {
+      if (ts.mediaType === 'video') allVideo.push(ts);
+    }
+  }
+  if (allVideo.length === 1) {
+    return { ts: allVideo[0], sender: allVideo[0].sender };
+  }
+  if (typeof (st.pc as any)?.getSenders === 'function') {
+    try {
+      const pcVideo = ((st.pc as any).getSenders() || []).filter((s: any) => s?.track?.kind === 'video');
+      if (resolvedTrackId) {
+        const matched = pcVideo.find((s: any) => s.track?.id === resolvedTrackId);
+        if (matched) return { sender: matched };
+      }
+      if (pcVideo.length === 1 && allVideo.length === 0) {
+        return { sender: pcVideo[0] };
+      }
+    } catch {
+      // Ignore getSenders failures
+    }
+  }
+  return { ambiguous: allVideo.length > 1 && !resolvedTrackId };
+}
+
+function readSenderParametersDiagnostic(
+  st: PeerState,
+  source: MediaSourceLabel,
+  resolvedTrackId?: string
+): SenderParametersDiagnostic {
+  const match = findMatchingVideoSender(st, source, resolvedTrackId);
+  const requested = match.ts?.requestedParams ? { ...match.ts.requestedParams } : undefined;
+  const sender = match.sender;
+
+  if (!sender) {
+    return {
+      ...(requested ? { requested } : {}),
+      readbackStatus: 'unavailable',
+      readbackError: match.ambiguous
+        ? 'Multiple active video senders; cannot uniquely associate sender parameters'
+        : 'No matching active video sender'
+    };
+  }
+  if (typeof sender.getParameters !== 'function') {
+    return {
+      ...(requested ? { requested } : {}),
+      readbackStatus: 'unavailable',
+      readbackError: 'sender.getParameters() unsupported'
+    };
+  }
+
+  try {
+    const raw = sender.getParameters();
+    if (!raw || typeof raw !== 'object' || typeof (raw as any).then === 'function') {
+      return {
+        ...(requested ? { requested } : {}),
+        readbackStatus: 'unavailable',
+        readbackError: 'sender.getParameters() returned no readable object'
+      };
+    }
+
+    const encodingsRaw = Array.isArray((raw as any).encodings) ? (raw as any).encodings : [];
+    const encodings: SenderEncodingDiagnostic[] = encodingsRaw.map((enc: any) => {
+      const maxBitrate = nonNegNum(enc?.maxBitrate);
+      const maxFramerate = nonNegNum(enc?.maxFramerate);
+      const scaleRaw = num(enc?.scaleResolutionDownBy);
+      return {
+        maxBitrate,
+        maxBitrateKbps: maxBitrate !== undefined ? Math.round(maxBitrate / 1000) : undefined,
+        maxFramerate,
+        scaleResolutionDownBy: scaleRaw !== undefined && scaleRaw > 0 ? scaleRaw : undefined,
+        active: typeof enc?.active === 'boolean' ? enc.active : undefined
+      };
+    });
+
+    return {
+      ...(requested ? { requested } : {}),
+      readbackStatus: 'available',
+      actual: {
+        degradationPreference: str((raw as any).degradationPreference),
+        encodings
+      }
+    };
+  } catch (err: any) {
+    return {
+      ...(requested ? { requested } : {}),
+      readbackStatus: 'failed',
+      readbackError: str(err?.message) ?? 'sender.getParameters() threw'
+    };
+  }
 }
 
 function classifyInboundSource(
@@ -707,18 +1042,19 @@ export class MediaManager {
             this.logScreenEvent('audio-track-ended', `Audio track ${audioTrack.id} ended`);
             this.screenAudioStatus = 'ended';
             this.screenAudioWarning = "Screen audio track ended or was disconnected. Video continues sharing.";
-            for (const st of this.pcs.values()) {
+            for (const [peerId, st] of this.pcs) {
               const senders = st.senders.get('screen') ?? [];
               const remaining: TrackSender[] = [];
               for (const ts of senders) {
                 if (ts.trackId === audioTrack.id || ts.sender.track === audioTrack) {
-                  this.pruneSamplesForTrack(ts.trackId);
+                  this.retireSenderTrack(peerId, st, ts.trackId, 'screen', 'audio');
                   try { st.pc.removeTrack(ts.sender); } catch {}
                 } else {
                   remaining.push(ts);
                 }
               }
               st.senders.set('screen', remaining);
+              this.refreshRetiredMediaTypes(st);
             }
             this.pruneSamplesForTrack(audioTrack.id);
             this.notify();
@@ -788,20 +1124,66 @@ export class MediaManager {
       }
       this.audioTrackListeners.clear();
     }
-    for (const st of this.pcs.values()) {
+    for (const [peerId, st] of this.pcs) {
       for (const ts of st.senders.get(kind) ?? []) {
-        this.pruneSamplesForTrack(ts.trackId);
+        this.retireSenderTrack(peerId, st, ts.trackId, kind, ts.mediaType);
         try { st.pc.removeTrack(ts.sender); } catch { /* already gone */ }
       }
       st.senders.delete(kind);
+      this.refreshRetiredMediaTypes(st);
     }
     s.getTracks().forEach((t) => {
+      for (const [peerId, st] of this.pcs) {
+        this.retireSenderTrack(peerId, st, t.id, kind, t.kind === 'audio' ? 'audio' : 'video');
+      }
       this.pruneSamplesForTrack(t.id);
       t.stop();
     });
     this.pruneSamplesForKind(kind, 'outbound');
     this.announce();
     this.notify();
+  }
+
+  private retireSenderTrack(
+    peerId: string,
+    st: PeerState,
+    trackId: string | undefined,
+    kind: MediaKind,
+    mediaType: 'audio' | 'video'
+  ) {
+    if (trackId) st.retiredTrackIds.add(trackId);
+    for (const [key, rec] of this.rtpSamples.entries()) {
+      if (rec.peerId !== peerId || rec.direction !== 'outbound' || rec.mediaType !== mediaType) continue;
+      if ((trackId && (rec.trackId === trackId || key.endsWith(`:${trackId}`))) || rec.mediaKind === kind) {
+        if (rec.ssrc !== undefined) st.retiredSsrcs.add(rec.ssrc);
+        this.rtpSamples.delete(key);
+      }
+    }
+    // Retire SSRC identities independently of rtpSamples (which may already be deleted on active:false)
+    for (const [ssrc, meta] of st.ssrcTrackMap.entries()) {
+      if (meta.mediaType !== mediaType) continue;
+      if ((trackId && meta.trackId === trackId) || meta.mediaKind === kind) {
+        st.retiredSsrcs.add(ssrc);
+        st.ssrcTrackMap.delete(ssrc);
+      }
+    }
+  }
+
+  private refreshRetiredMediaTypes(st: PeerState) {
+    for (const mediaType of ['video', 'audio'] as const) {
+      let hasActive = false;
+      for (const senders of st.senders.values()) {
+        if (senders.some((ts) => ts.mediaType === mediaType)) {
+          hasActive = true;
+          break;
+        }
+      }
+      if (hasActive) {
+        st.retiredMediaTypes.delete(mediaType);
+      } else if (st.retiredTrackIds.size > 0 || st.retiredSsrcs.size > 0) {
+        st.retiredMediaTypes.add(mediaType);
+      }
+    }
   }
 
   private pruneSamplesForTrack(trackId: string | undefined) {
@@ -1015,6 +1397,9 @@ export class MediaManager {
 
     // 3. Process RTP Reports
     const rem = this.remote.get(peerId);
+    const seenOutboundSampleKeys = new Set<string>();
+    const seenOutboundSsrcs = new Set<number>();
+    const activeOutboundTracks = new Map<string, { mediaType: 'audio' | 'video'; trackId: string }>();
 
     for (const r of reports) {
       if (r.type === 'inbound-rtp') {
@@ -1211,53 +1596,121 @@ export class MediaManager {
         if (!isVideo && !isAudio) continue;
 
         const mediaType = isVideo ? 'video' : 'audio';
-        const streamKey = String(r.ssrc ?? r.trackIdentifier ?? r.trackId ?? r.id);
+        const mediaSource = findMediaSourceReport(r, getReport);
+        const resolvedTrackId = resolveOutboundTrackId(r, mediaSource);
+        const curSsrc = nonNegNum(r.ssrc);
+        const streamKey = String(r.ssrc ?? resolvedTrackId ?? r.id);
         const sampleKey = `${peerId}:outbound:${mediaType}:${streamKey}`;
-        const prev = this.rtpSamples.get(sampleKey);
-        const nowTs = typeof r.timestamp === 'number' && r.timestamp > 0 ? r.timestamp : Date.now();
 
-        const curBytes = num(r.bytesSent);
-        const curPackets = num(r.packetsSent);
-        const curFramesSent = num(r.framesSent);
-        const curFramesEncoded = num(r.framesEncoded);
+        const activeIdentity = collectActiveOutboundIdentity(st, mediaType, this.local);
+        const existingSample = this.rtpSamples.get(sampleKey);
+        const knownSsrcMeta = curSsrc !== undefined ? st.ssrcTrackMap.get(curSsrc) : undefined;
+        if (isStaleOutboundReport(r, resolvedTrackId, curSsrc, st, activeIdentity, mediaType)) {
+          this.rtpSamples.delete(sampleKey);
+          if (
+            curSsrc !== undefined &&
+            shouldRetireOutboundSsrc(resolvedTrackId, existingSample, knownSsrcMeta, st, activeIdentity, mediaType)
+          ) {
+            st.retiredSsrcs.add(curSsrc);
+            st.ssrcTrackMap.delete(curSsrc);
+          }
+          continue;
+        }
+
+        const prev = existingSample;
+        const nowTs = typeof r.timestamp === 'number' && Number.isFinite(r.timestamp) && r.timestamp > 0 ? r.timestamp : Date.now();
+        const deltaMs = validSampleWindowMs(nowTs, prev);
+
+        const curBytes = nonNegNum(r.bytesSent);
+        const curPackets = nonNegNum(r.packetsSent);
+        const curFramesSent = nonNegNum(r.framesSent);
+        const curFramesEncoded = nonNegNum(r.framesEncoded);
+        const curTotalEncodeTime = nonNegNum(r.totalEncodeTime);
+        const curQLDurations = parseQualityLimitationDurations(r.qualityLimitationDurations);
+
         const bitrateKbps = computeBitrateKbps(curBytes, nowTs, prev);
         const codec = formatCodecInfo(r.codecId, codecMap);
-        const source = classifyOutboundSource(r, mediaType, st);
+        const source = classifyOutboundSource(r, mediaType, st, resolvedTrackId);
         let outboundAudioEnergy: number | undefined;
 
         if (isVideo) {
+          const rawTargetBitrate = nonNegNum(r.targetBitrate);
+          const targetBitrateKbps = rawTargetBitrate !== undefined ? Math.round(rawTargetBitrate / 1000) : undefined;
+
+          const deltaFramesEncoded = deltaMs !== undefined ? computeNonNegDelta(curFramesEncoded, prev?.framesEncoded) : undefined;
+          const deltaFramesSent = deltaMs !== undefined ? computeNonNegDelta(curFramesSent, prev?.framesSent) : undefined;
+          const deltaTotalEncodeTime = deltaMs !== undefined ? computeNonNegDelta(curTotalEncodeTime, prev?.totalEncodeTime) : undefined;
+
+          const encodedFps = deltaMs !== undefined && deltaFramesEncoded !== undefined
+            ? Number((deltaFramesEncoded / (deltaMs / 1000)).toFixed(1))
+            : undefined;
+
+          // Division by deltaFramesEncoded === 0 is undefined; resets invalidate avgEncodeTimeMs cleanly
+          const avgEncodeTimeMs = deltaFramesEncoded !== undefined && deltaFramesEncoded > 0 && deltaTotalEncodeTime !== undefined
+            ? Number(((deltaTotalEncodeTime / deltaFramesEncoded) * 1000).toFixed(1))
+            : undefined;
+
+          const deltaQualityLimitationDurations = computeQualityLimitationDeltas(
+            curQLDurations,
+            prev?.qualityLimitationDurations,
+            deltaMs
+          );
+
+          const captureWidth = (() => {
+            const w = num(mediaSource?.width);
+            return w !== undefined && w > 0 ? w : undefined;
+          })();
+          const captureHeight = (() => {
+            const h = num(mediaSource?.height);
+            return h !== undefined && h > 0 ? h : undefined;
+          })();
+          const captureFps = nonNegNum(mediaSource?.framesPerSecond);
+
+          const senderParameters = readSenderParametersDiagnostic(st, source, resolvedTrackId);
+
           const ov: OutboundVideoDiagnostic = {
-            trackId: r.trackIdentifier ?? r.trackId,
+            trackId: resolvedTrackId,
             source,
-            ssrc: num(r.ssrc),
+            ssrc: curSsrc,
+            active: typeof r.active === 'boolean' ? r.active : undefined,
             bytesSent: curBytes,
             bitrateKbps,
+            targetBitrateKbps,
             framesEncoded: curFramesEncoded,
             framesSent: curFramesSent,
+            deltaFramesEncoded,
+            deltaFramesSent,
+            encodedFps,
             frameWidth: num(r.frameWidth),
             frameHeight: num(r.frameHeight),
-            framesPerSecond: num(r.framesPerSecond),
+            framesPerSecond: nonNegNum(r.framesPerSecond),
+            captureWidth,
+            captureHeight,
+            captureFps,
             qualityLimitationReason: str(r.qualityLimitationReason),
-            qualityLimitationDurations: typeof r.qualityLimitationDurations === 'object' && r.qualityLimitationDurations !== null ? r.qualityLimitationDurations : undefined,
-            retransmittedBytesSent: num(r.retransmittedBytesSent),
-            retransmittedPacketsSent: num(r.retransmittedPacketsSent),
-            nackCount: num(r.nackCount),
-            pliCount: num(r.pliCount),
+            qualityLimitationDurations: curQLDurations,
+            deltaQualityLimitationDurations,
+            totalEncodeTime: curTotalEncodeTime,
+            deltaTotalEncodeTime: deltaTotalEncodeTime !== undefined ? Number(deltaTotalEncodeTime.toFixed(6)) : undefined,
+            avgEncodeTimeMs,
+            retransmittedBytesSent: nonNegNum(r.retransmittedBytesSent),
+            retransmittedPacketsSent: nonNegNum(r.retransmittedPacketsSent),
+            nackCount: nonNegNum(r.nackCount),
+            pliCount: nonNegNum(r.pliCount),
             codec,
-            encoderImplementation: str(r.encoderImplementation)
+            encoderImplementation: str(r.encoderImplementation),
+            senderParameters
           };
           diag.outboundVideoStreams.push(ov);
         } else {
           // Outbound Audio
-          const trackId = r.trackIdentifier ?? r.trackId;
+          const trackId = resolvedTrackId;
           const matchedTrack = (
             source === 'screen-audio' ? this.local.screen?.getAudioTracks().find(t => t.id === trackId) :
             source === 'mic' ? this.local.mic?.getAudioTracks().find(t => t.id === trackId) :
             undefined
           );
 
-          // Correction 1: Inspect outbound-rtp.mediaSourceId and resolve media-source report
-          const mediaSource = r.mediaSourceId ? getReport(r.mediaSourceId) : undefined;
           const audioLevel = num(mediaSource?.audioLevel) ?? num(r.audioLevel);
           const totalAudioEnergy = num(mediaSource?.totalAudioEnergy) ?? num(r.totalAudioEnergy);
           outboundAudioEnergy = totalAudioEnergy;
@@ -1275,10 +1728,11 @@ export class MediaManager {
             audioStatus = 'unknown';
           }
 
+          const rawTargetBitrate = nonNegNum(r.targetBitrate);
           const oa: OutboundAudioDiagnostic = {
             trackId,
             source,
-            ssrc: num(r.ssrc),
+            ssrc: curSsrc,
             bytesSent: curBytes,
             bitrateKbps,
             packetsSent: curPackets,
@@ -1287,7 +1741,7 @@ export class MediaManager {
             audioLevel,
             totalAudioEnergy,
             codec,
-            targetBitrateKbps: typeof r.targetBitrate === 'number' ? Math.round(r.targetBitrate / 1000) : undefined,
+            targetBitrateKbps: rawTargetBitrate !== undefined ? Math.round(rawTargetBitrate / 1000) : undefined,
             trackMuted: matchedTrack ? matchedTrack.muted : undefined,
             trackEnabled: matchedTrack ? matchedTrack.enabled : undefined,
             audioActive,
@@ -1296,20 +1750,75 @@ export class MediaManager {
           diag.outboundAudioStreams.push(oa);
         }
 
-        // Store new sample with trackId and mediaKind
+        // Store new sample with trackId, mediaKind, ssrc, and encode counters
+        const resolvedMediaKind: MediaKind | undefined =
+          source === 'screen' || source === 'screen-audio' ? 'screen' :
+          source === 'cam' ? 'cam' :
+          source === 'mic' ? 'mic' :
+          undefined;
         this.rtpSamples.set(sampleKey, {
           timestamp: nowTs,
           peerId,
           direction: 'outbound',
           mediaType: isVideo ? 'video' : 'audio',
-          mediaKind: source === 'screen' || source === 'screen-audio' ? 'screen' : source === 'cam' ? 'cam' : source === 'mic' ? 'mic' : undefined,
-          trackId: r.trackIdentifier ?? r.trackId,
+          mediaKind: resolvedMediaKind,
+          trackId: resolvedTrackId,
+          ssrc: curSsrc,
           bytes: curBytes,
           packets: curPackets,
           framesSent: curFramesSent,
           framesEncoded: curFramesEncoded,
+          totalEncodeTime: curTotalEncodeTime,
+          qualityLimitationDurations: curQLDurations,
           audioEnergy: outboundAudioEnergy
         });
+        seenOutboundSampleKeys.add(sampleKey);
+        if (curSsrc !== undefined) {
+          seenOutboundSsrcs.add(curSsrc);
+          const prevMeta = st.ssrcTrackMap.get(curSsrc);
+          const trackChanged = Boolean(resolvedTrackId && prevMeta?.trackId && resolvedTrackId !== prevMeta.trackId);
+          st.ssrcTrackMap.set(curSsrc, {
+            trackId: resolvedTrackId ?? prevMeta?.trackId,
+            mediaKind: resolvedMediaKind ?? (trackChanged ? undefined : prevMeta?.mediaKind),
+            mediaType
+          });
+        }
+        if (resolvedTrackId) {
+          activeOutboundTracks.set(`${mediaType}:${resolvedTrackId}`, { mediaType, trackId: resolvedTrackId });
+        }
+      }
+    }
+
+    // Prune superseded/orphaned SSRC samples & auxiliary mappings after all active reports have been observed
+    if (activeOutboundTracks.size > 0 || st.retiredTrackIds.size > 0 || st.retiredSsrcs.size > 0) {
+      for (const [key, rec] of this.rtpSamples.entries()) {
+        if (rec.peerId !== peerId || rec.direction !== 'outbound' || seenOutboundSampleKeys.has(key)) continue;
+        const isSupersededForActiveTrack = Boolean(
+          rec.mediaType &&
+          rec.trackId &&
+          activeOutboundTracks.has(`${rec.mediaType}:${rec.trackId}`)
+        );
+        const isKnownRetired = Boolean(
+          (rec.trackId && st.retiredTrackIds.has(rec.trackId)) ||
+          (rec.ssrc !== undefined && st.retiredSsrcs.has(rec.ssrc))
+        );
+        if (isSupersededForActiveTrack || isKnownRetired) {
+          this.rtpSamples.delete(key);
+        }
+      }
+      for (const [ssrc, meta] of st.ssrcTrackMap.entries()) {
+        if (seenOutboundSsrcs.has(ssrc)) continue;
+        const isSupersededForActiveTrack = Boolean(
+          meta.trackId &&
+          activeOutboundTracks.has(`${meta.mediaType}:${meta.trackId}`)
+        );
+        const isKnownRetiredTrack = Boolean(meta.trackId && st.retiredTrackIds.has(meta.trackId));
+        if (isKnownRetiredTrack) {
+          st.retiredSsrcs.add(ssrc);
+          st.ssrcTrackMap.delete(ssrc);
+        } else if (isSupersededForActiveTrack || st.retiredSsrcs.has(ssrc)) {
+          st.ssrcTrackMap.delete(ssrc);
+        }
       }
     }
 
@@ -1322,7 +1831,18 @@ export class MediaManager {
 
   private createPc(id: string): PeerState {
     const pc = new RTCPeerConnection(this.cfg);
-    const st: PeerState = { pc, polite: this.t.clientId < id, makingOffer: false, ignoreOffer: false, senders: new Map(), candidateQueue: [] };
+    const st: PeerState = {
+      pc,
+      polite: this.t.clientId < id,
+      makingOffer: false,
+      ignoreOffer: false,
+      senders: new Map(),
+      candidateQueue: [],
+      retiredTrackIds: new Set(),
+      retiredSsrcs: new Set(),
+      retiredMediaTypes: new Set(),
+      ssrcTrackMap: new Map()
+    };
     pc.onicecandidate = (e) => { if (e.candidate) this.sig(id, { candidate: e.candidate.toJSON() }); };
     pc.onnegotiationneeded = async () => {
       try { st.makingOffer = true; await pc.setLocalDescription(); this.sig(id, { description: pc.localDescription?.toJSON() }); }
@@ -1344,23 +1864,33 @@ export class MediaManager {
     const existing = st.senders.get(kind);
     if (existing && existing.length > 0) {
       for (const ts of existing) {
-        this.pruneSamplesForTrack(ts.trackId);
+        this.retireSenderTrack(id, st, ts.trackId, kind, ts.mediaType);
         try { st.pc.removeTrack(ts.sender); } catch { /* ignore */ }
       }
       st.senders.delete(kind);
+      this.refreshRetiredMediaTypes(st);
     }
     const senders: TrackSender[] = [];
     for (const tr of stream.getTracks()) {
       try {
         const sender = st.pc.addTrack(tr, stream);
-        senders.push({
+        const mediaType = tr.kind as 'audio' | 'video';
+        st.retiredTrackIds.delete(tr.id);
+        st.retiredMediaTypes.delete(mediaType);
+        const ts: TrackSender = {
           sender,
           trackId: tr.id,
           kind,
-          mediaType: tr.kind as 'audio' | 'video'
-        });
+          mediaType
+        };
+        senders.push(ts);
         if (kind === 'screen') {
           this.logScreenEvent('track-added-to-peer', `Peer: ${id}, track: ${tr.kind} (${tr.id})`);
+          if (tr.kind === 'video') {
+            ts.requestedParams = {
+              setParametersStatus: 'unsupported'
+            };
+          }
           if (tr.kind === 'video' && typeof sender.getParameters === 'function') {
             try {
               const params = sender.getParameters();
@@ -1374,13 +1904,37 @@ export class MediaManager {
                   params.encodings[0].maxBitrate = targetBitrate;
                   modified = true;
                 }
+                const requestedPref = str((params as any).degradationPreference);
+                const appliedBitrate = num(params.encodings[0].maxBitrate);
+                ts.requestedParams = {
+                  ...(requestedPref ? { degradationPreference: requestedPref } : {}),
+                  ...(appliedBitrate !== undefined
+                    ? { maxBitrate: appliedBitrate, maxBitrateKbps: Math.round(appliedBitrate / 1000) }
+                    : {}),
+                  setParametersStatus: modified && typeof sender.setParameters === 'function' ? 'pending' : 'unsupported'
+                };
                 if (modified && typeof sender.setParameters === 'function') {
-                  sender.setParameters(params).catch((err) => {
+                  sender.setParameters(params).then(() => {
+                    if (ts.requestedParams) ts.requestedParams.setParametersStatus = 'applied';
+                  }).catch((err) => {
+                    if (ts.requestedParams) {
+                      ts.requestedParams.setParametersStatus = 'rejected';
+                      ts.requestedParams.setParametersError = str(err?.message) ?? 'setParameters rejected';
+                    }
                     console.warn('[media] Safe setParameters notice:', err?.message);
                   });
                 }
+              } else if (ts.requestedParams) {
+                ts.requestedParams = { setParametersStatus: 'none' };
               }
-            } catch {
+            } catch (err: any) {
+              if (ts.requestedParams) {
+                const errMsg = str(err?.message);
+                ts.requestedParams = {
+                  setParametersStatus: 'unsupported',
+                  ...(errMsg ? { setParametersError: errMsg } : {})
+                };
+              }
               // Gracefully handle unsupported getParameters/setParameters
             }
           }
@@ -1393,7 +1947,17 @@ export class MediaManager {
   }
   private dropPeer(id: string) {
     const st = this.pcs.get(id);
-    if (st) { st.pc.ontrack = null; st.pc.onicecandidate = null; st.pc.onnegotiationneeded = null; st.pc.close(); this.pcs.delete(id); }
+    if (st) {
+      st.ssrcTrackMap.clear();
+      st.retiredTrackIds.clear();
+      st.retiredSsrcs.clear();
+      st.retiredMediaTypes.clear();
+      st.pc.ontrack = null;
+      st.pc.onicecandidate = null;
+      st.pc.onnegotiationneeded = null;
+      st.pc.close();
+      this.pcs.delete(id);
+    }
     this.remote.delete(id); this.announced.delete(id);
     this.inFlightStats.delete(id);
     for (const k of [...this.rtpSamples.keys()]) {
