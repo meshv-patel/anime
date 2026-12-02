@@ -226,7 +226,229 @@ for (const kw of networkKeywords) {
   check(`Zero references to "${kw}" across season code`, !inLib && !inComp, `(lib: ${inLib}, comp: ${inComp})`);
 }
 
-console.log(`\n--- JAPANESE SEASONAL ATMOSPHERE TEST SUMMARY: ${failed === 0 ? 'ALL PASSED' : failed + ' FAILED'} ---`);
-if (failed > 0) {
-  process.exit(1);
+// 11. Behavioral Pause & Resume Rendering Tests (Mounted React Component)
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { SeasonalAtmosphere } from '../src/components/SeasonalAtmosphere';
+
+class SeasonMockNode {
+  nodeType: number;
+  ownerDocument: SeasonMockDoc;
+  parentNode: SeasonMockNode | null = null;
+  childNodes: SeasonMockNode[] = [];
+  nodeValue: string | null = null;
+  namespaceURI = 'http://www.w3.org/1999/xhtml';
+  constructor(nodeType: number, ownerDocument: SeasonMockDoc, nodeValue: string | null = null) {
+    this.nodeType = nodeType;
+    this.ownerDocument = ownerDocument;
+    this.nodeValue = nodeValue;
+  }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.childNodes.indexOf(this);
+    return i >= 0 ? this.parentNode.childNodes[i + 1] ?? null : null;
+  }
+  appendChild(child: SeasonMockNode): SeasonMockNode { return this.insertBefore(child, null); }
+  insertBefore(child: SeasonMockNode, ref: SeasonMockNode | null): SeasonMockNode {
+    if (child.nodeType === 11) {
+      for (const g of [...child.childNodes]) this.insertBefore(g, ref);
+      return child;
+    }
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    const idx = ref ? this.childNodes.indexOf(ref) : -1;
+    if (idx === -1) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild(child: SeasonMockNode): SeasonMockNode {
+    const idx = this.childNodes.indexOf(child);
+    if (idx !== -1) { this.childNodes.splice(idx, 1); child.parentNode = null; }
+    return child;
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  set textContent(v: string) {
+    for (const c of [...this.childNodes]) c.parentNode = null;
+    this.childNodes = [];
+    if (v) this.appendChild(new SeasonMockNode(3, this.ownerDocument, String(v)));
+  }
 }
+
+class SeasonMockEl extends SeasonMockNode {
+  tagName: string;
+  nodeName: string;
+  attrs = new Map<string, string>();
+  style: Record<string, any> = {};
+  constructor(tag: string, ownerDocument: SeasonMockDoc, ns = 'http://www.w3.org/1999/xhtml') {
+    super(1, ownerDocument);
+    this.tagName = tag.toUpperCase();
+    this.nodeName = this.tagName;
+    this.namespaceURI = ns;
+  }
+  get className() { return this.attrs.get('class') ?? ''; }
+  set className(v: string) { this.attrs.set('class', v); }
+  setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
+  removeAttribute(k: string) { this.attrs.delete(k); }
+  getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+  setAttributeNS(_ns: string, k: string, v: string) { this.attrs.set(k, String(v)); }
+}
+
+class SeasonMockIFrame extends SeasonMockEl {}
+
+class SeasonMockDoc extends SeasonMockNode {
+  body: SeasonMockEl;
+  documentElement: SeasonMockEl;
+  defaultView: any = null;
+  constructor() {
+    super(9, null as any);
+    this.ownerDocument = this;
+    this.documentElement = new SeasonMockEl('html', this);
+    this.body = new SeasonMockEl('body', this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+  }
+  createElement(t: string) { return new SeasonMockEl(t, this); }
+  createElementNS(ns: string, t: string) { return new SeasonMockEl(t, this, ns); }
+  createTextNode(t: string) { return new SeasonMockNode(3, this, String(t)); }
+  createComment(t: string) { return new SeasonMockNode(8, this, String(t)); }
+  createDocumentFragment() { return new SeasonMockNode(11, this); }
+  get activeElement() { return this.body; }
+}
+
+function countByClass(root: SeasonMockNode, cls: string): number {
+  let n = 0;
+  const walk = (node: SeasonMockNode) => {
+    if (node instanceof SeasonMockEl && node.className.split(/\s+/).includes(cls)) n++;
+    for (const c of node.childNodes) walk(c);
+  };
+  walk(root);
+  return n;
+}
+
+function findFirstByClass(root: SeasonMockNode, cls: string): SeasonMockEl | null {
+  let hit: SeasonMockEl | null = null;
+  const walk = (node: SeasonMockNode) => {
+    if (hit) return;
+    if (node instanceof SeasonMockEl && node.className.split(/\s+/).includes(cls)) { hit = node; return; }
+    for (const c of node.childNodes) walk(c);
+  };
+  walk(root);
+  return hit;
+}
+
+async function runSeasonalBehavioralTests() {
+  console.log('\n11. Testing SeasonalAtmosphere Pause & Resume Lifecycle');
+  const prevDoc = (globalThis as any).document;
+  const prevWin = (globalThis as any).window;
+  const prevIFrame = (globalThis as any).HTMLIFrameElement;
+  const prevAct = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+
+  const doc = new SeasonMockDoc();
+  const win: any = {
+    document: doc,
+    HTMLIFrameElement: SeasonMockIFrame,
+    localStorage: mockStorage
+  };
+  doc.defaultView = win;
+  Object.assign(globalThis, {
+    document: doc,
+    window: win,
+    HTMLIFrameElement: SeasonMockIFrame,
+    IS_REACT_ACT_ENVIRONMENT: true
+  });
+
+  try {
+    saveSeasonPreference('summer');
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const root = createRoot(container as any);
+
+    await React.act(async () => {
+      root.render(React.createElement(SeasonalAtmosphere, { paused: false }));
+    });
+    const wrapper1 = findFirstByClass(container, 'seasonal-atmosphere');
+    check(
+      'Unpaused SeasonalAtmosphere renders 8 seasonal particles with active season and glow',
+      countByClass(container, 'seasonal-particle') === 8 &&
+      countByClass(container, 'summer-firefly-glow') === 8 &&
+      countByClass(container, 'seasonal-ambient-glow') === 1 &&
+      wrapper1?.getAttribute('data-season') === 'summer' &&
+      wrapper1?.getAttribute('data-paused') === 'false'
+    );
+
+    // Pause while local screen share is active & switch seasonal preference while paused
+    await React.act(async () => {
+      root.render(React.createElement(SeasonalAtmosphere, { paused: true }));
+    });
+    check(
+      'Paused SeasonalAtmosphere suppresses all animated particle nodes while preserving glow and theme',
+      countByClass(container, 'seasonal-particle') === 0 &&
+      countByClass(container, 'summer-firefly-glow') === 0 &&
+      countByClass(container, 'seasonal-ambient-glow') === 1 &&
+      findFirstByClass(container, 'seasonal-atmosphere')?.getAttribute('data-season') === 'summer' &&
+      findFirstByClass(container, 'seasonal-atmosphere')?.getAttribute('data-paused') === 'true'
+    );
+
+    await React.act(async () => {
+      saveSeasonPreference('autumn');
+    });
+    check(
+      'Changing season preference while paused updates theme attribute cleanly without restoring particles',
+      findFirstByClass(container, 'seasonal-atmosphere')?.getAttribute('data-season') === 'autumn' &&
+      countByClass(container, 'seasonal-particle') === 0
+    );
+
+    // Resume when local sharing stops
+    await React.act(async () => {
+      root.render(React.createElement(SeasonalAtmosphere, { paused: false }));
+    });
+    check(
+      'Resuming SeasonalAtmosphere (paused: false) immediately restores 8 particles for preserved season',
+      countByClass(container, 'seasonal-particle') === 8 &&
+      countByClass(container, 'particle-momiji') === 8 &&
+      findFirstByClass(container, 'seasonal-atmosphere')?.getAttribute('data-season') === 'autumn' &&
+      findFirstByClass(container, 'seasonal-atmosphere')?.getAttribute('data-paused') === 'false'
+    );
+
+    await React.act(async () => {
+      root.unmount();
+    });
+
+    // Verify SSR default unpaused vs paused markup (after unmounting live root cleanly)
+    saveSeasonPreference('spring');
+    const unpausedSsr = renderToStaticMarkup(React.createElement(SeasonalAtmosphere));
+    const pausedSsr = renderToStaticMarkup(React.createElement(SeasonalAtmosphere, { paused: true }));
+    check(
+      'SeasonalAtmosphere SSR omits particles only when paused=true and defaults to unpaused',
+      unpausedSsr.includes('particle-sakura') && !pausedSsr.includes('seasonal-particle') && pausedSsr.includes('seasonal-glow-spring')
+    );
+
+    // Verify RoomPage wires paused specifically to local isScreenSharing (not remote screenActive)
+    const roomPageSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/RoomPage.tsx'), 'utf8');
+    check(
+      'RoomPage passes paused={isScreenSharing} (local sharer only) to SeasonalAtmosphere',
+      roomPageSrc.includes("const isScreenSharing = media?.isLocal('screen') ?? false;") &&
+      roomPageSrc.includes('<SeasonalAtmosphere paused={isScreenSharing} />') &&
+      !roomPageSrc.includes('<SeasonalAtmosphere paused={screenActive}')
+    );
+  } finally {
+    Object.assign(globalThis, {
+      document: prevDoc,
+      window: prevWin,
+      HTMLIFrameElement: prevIFrame,
+      IS_REACT_ACT_ENVIRONMENT: prevAct
+    });
+  }
+}
+
+runSeasonalBehavioralTests().then(() => {
+  console.log(`\n--- JAPANESE SEASONAL ATMOSPHERE TEST SUMMARY: ${failed === 0 ? 'ALL PASSED' : failed + ' FAILED'} ---`);
+  process.exit(failed > 0 ? 1 : 0);
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -28,7 +28,7 @@ interface Particle {
  * Completely non-interactive (pointer-events: none), lightweight, zero external assets.
  * Respects prefers-reduced-motion.
  */
-export function SeasonalAtmosphere() {
+export function SeasonalAtmosphere({ paused = false }: { paused?: boolean }) {
   const [pref, setPref] = useState<SeasonPreference>(loadSeasonPreference);
   const [activeSeason, setActiveSeason] = useState<SeasonalTheme>(() => resolveActiveSeason(pref));
 
@@ -62,12 +62,13 @@ export function SeasonalAtmosphere() {
       className="seasonal-atmosphere pointer-events-none fixed inset-0 z-0 overflow-hidden"
       aria-hidden="true"
       data-season={activeSeason}
+      data-paused={paused ? 'true' : 'false'}
     >
       {/* Background ambient corner glow tint */}
       <div className={`seasonal-ambient-glow seasonal-glow-${activeSeason}`} />
 
-      {/* Seasonal floating motifs */}
-      {activeSeason === 'spring' && (
+      {/* Seasonal floating motifs (suppressed when paused during local screen sharing) */}
+      {!paused && activeSeason === 'spring' && (
         <div className="season-particles season-spring">
           {particles.map((p) => (
             <div
@@ -100,7 +101,7 @@ export function SeasonalAtmosphere() {
         </div>
       )}
 
-      {activeSeason === 'summer' && (
+      {!paused && activeSeason === 'summer' && (
         <div className="season-particles season-summer">
           {particles.map((p) => (
             <div
@@ -121,7 +122,7 @@ export function SeasonalAtmosphere() {
         </div>
       )}
 
-      {activeSeason === 'autumn' && (
+      {!paused && activeSeason === 'autumn' && (
         <div className="season-particles season-autumn">
           {particles.map((p) => (
             <div
@@ -156,7 +157,7 @@ export function SeasonalAtmosphere() {
         </div>
       )}
 
-      {activeSeason === 'winter' && (
+      {!paused && activeSeason === 'winter' && (
         <div className="season-particles season-winter">
           {particles.map((p) => (
             <div

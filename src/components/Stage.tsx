@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
+  Eye,
+  EyeOff,
   Maximize,
   Minimize,
   MonitorOff,
@@ -62,6 +64,13 @@ function StreamVideo({
     return () => {
       stream.removeEventListener('addtrack', handleTrackChange);
       stream.removeEventListener('removetrack', handleTrackChange);
+      // Detach video consumer immediately on unmount without stopping or mutating stream tracks.
+      try {
+        el.pause?.();
+      } catch {
+        // Ignore if DOM environment lacks pause implementation
+      }
+      el.srcObject = null;
     };
   }, [stream]);
 
@@ -80,7 +89,7 @@ function StreamVideo({
 
   return (
     <div className="relative h-full w-full">
-      <video ref={ref} autoPlay playsInline muted={muted} className={className} />
+      <video ref={ref} autoPlay playsInline muted={muted} data-screen-preview-video="true" className={className} />
       {autoplayBlocked && (
         <div className="absolute inset-0 z-30 grid place-items-center bg-black/70 backdrop-blur-sm p-4 text-center">
           <button
@@ -131,9 +140,23 @@ interface Props {
   onDismissScreenError?: () => void;
 }
 
+interface HostPreviewSession {
+  owner: 'me' | string | null;
+  stream: MediaStream | null;
+  visible: boolean;
+}
+
 export function Stage(p: Props) {
   const [screenVolume, setScreenVolume] = useState(1);
   const [screenMuted, setScreenMuted] = useState(false);
+  const [previewSession, setPreviewSession] = useState<HostPreviewSession>({
+    owner: null,
+    stream: null,
+    visible: false
+  });
+  const showPreviewBtnRef = useRef<HTMLButtonElement>(null);
+  const hidePreviewBtnRef = useRef<HTMLButtonElement>(null);
+  const pendingPreviewFocusRef = useRef<'show' | 'hide' | null>(null);
 
   const url = p.source ? (p.source.kind === 'local' ? p.localFile?.url ?? null : p.source.url) : null;
   const { ref, st, adapter } = useVideoElement(url, p.source?.kind ?? null, () => p.sync?.onReady());
@@ -142,6 +165,109 @@ export function Stage(p: Props) {
 
   const showScreen = p.viewMode === 'screen' && !!p.screenStream;
   const hasContent = showScreen || !!p.source;
+  const isLocalScreenHost = p.screenOwner === 'me';
+  const hostPreviewVisible =
+    isLocalScreenHost &&
+    p.screenStream !== null &&
+    previewSession.owner === 'me' &&
+    previewSession.stream === p.screenStream &&
+    previewSession.visible;
+  const showHostLiveVideo = !isLocalScreenHost || hostPreviewVisible;
+
+  // Clear saved preview visibility whenever sharing stops or stream/ownership changes so restarted shares start hidden.
+  useEffect(() => {
+    if (!isLocalScreenHost || !p.screenStream || (previewSession.stream !== null && previewSession.stream !== p.screenStream)) {
+      setPreviewSession((prev) =>
+        prev.visible || prev.stream !== null || prev.owner !== null
+          ? { owner: null, stream: null, visible: false }
+          : prev
+      );
+    }
+  }, [isLocalScreenHost, p.screenStream, previewSession.stream]);
+
+  // Restore keyboard focus across Show/Hide button unmount cleanly without focus-stealing on initial mount or share transitions.
+  useEffect(() => {
+    if (!showScreen || !isLocalScreenHost) {
+      pendingPreviewFocusRef.current = null;
+      return;
+    }
+    const target = pendingPreviewFocusRef.current;
+    if (!target) return;
+    if (target === 'hide' && hostPreviewVisible && hidePreviewBtnRef.current) {
+      pendingPreviewFocusRef.current = null;
+      hidePreviewBtnRef.current.focus();
+    } else if (target === 'show' && !hostPreviewVisible && showPreviewBtnRef.current) {
+      pendingPreviewFocusRef.current = null;
+      showPreviewBtnRef.current.focus();
+    }
+  }, [showScreen, isLocalScreenHost, hostPreviewVisible]);
+
+  const handleShowHostPreview = () => {
+    pendingPreviewFocusRef.current = 'hide';
+    setPreviewSession({ owner: 'me', stream: p.screenStream, visible: true });
+  };
+
+  const handleHideHostPreview = () => {
+    pendingPreviewFocusRef.current = 'show';
+    setPreviewSession({ owner: 'me', stream: p.screenStream, visible: false });
+  };
+
+  const screenHeaderContent = (
+    <>
+      <div className="pointer-events-auto flex flex-wrap items-center gap-2 pr-24 sm:pr-28">
+        <span className="flex items-center gap-1.5 rounded-full bg-sakura-500 px-3 py-1 text-xs font-extrabold text-white shadow-lg">
+          <span className="h-2 w-2 animate-pulse rounded-full bg-white" />
+          {p.screenOwner === 'me' ? 'You are sharing' : `LIVE • ${p.sharerName}'s Screen`}
+        </span>
+        <span className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold shadow ${
+          isLocalScreenHost
+            ? p.hasScreenAudio
+              ? 'bg-black/90 text-emerald-300 border border-emerald-500/40'
+              : 'bg-black/90 text-amber-300 border border-amber-500/40'
+            : `backdrop-blur-md ${p.hasScreenAudio ? 'bg-black/70 text-emerald-300 border border-emerald-500/30' : 'bg-black/70 text-amber-300 border border-amber-500/30'}`
+        }`}>
+          {p.hasScreenAudio ? <Volume2 size={12} /> : <VolumeX size={12} />}
+          {p.hasScreenAudio ? 'Stereo Audio' : 'No Audio'}
+        </span>
+        {p.screenOwner === 'me' && (
+          <>
+            <button
+              type="button"
+              onClick={p.onStopScreen}
+              className="flex items-center gap-1.5 rounded-full bg-black/90 hover:bg-sakura-600 text-white border border-white/25 px-3 py-1 text-xs font-bold shadow transition active:scale-95"
+              title="Stop sharing your screen"
+            >
+              <MonitorOff size={12} />
+              <span>Stop Sharing</span>
+            </button>
+            {hostPreviewVisible && (
+              <button
+                ref={hidePreviewBtnRef}
+                type="button"
+                onClick={handleHideHostPreview}
+                data-host-preview-toggle="hide"
+                className="flex items-center gap-1.5 rounded-full bg-black/90 hover:bg-white/15 text-white border border-white/25 px-3 py-1 text-xs font-bold shadow transition active:scale-95"
+                title="Hide local live self-preview"
+              >
+                <EyeOff size={12} aria-hidden="true" />
+                <span>Hide live preview</span>
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Host Audio Warning Notice (if no audio captured) */}
+      {p.screenOwner === 'me' && p.screenAudioWarning && (
+        <div className="max-w-md pointer-events-auto">
+          <div className="text-xs text-amber-200/95 bg-ink-950/95 border border-amber-500/40 rounded-xl p-2.5 shadow-xl flex items-start gap-2">
+            <span className="shrink-0 text-sm">💡</span>
+            <p className="flex-1">{p.screenAudioWarning}</p>
+          </div>
+        </div>
+      )}
+    </>
+  );
 
   // Silence the background direct video player while shared screen is in front
   useEffect(() => {
@@ -171,54 +297,74 @@ export function Stage(p: Props) {
 
       {/* 1. Active Screen Share (Primary Watch Experience) */}
       {showScreen && (
-        <div className="absolute inset-0 bg-black">
-          <StreamVideo
-            stream={p.screenStream}
-            volume={p.screenOwner === 'me' ? 0 : screenVolume}
-            muted={p.screenOwner === 'me' ? true : screenMuted}
-            className="h-full w-full object-contain"
-          />
+        showHostLiveVideo ? (
+          <div className="absolute inset-0 bg-black">
+            <StreamVideo
+              stream={p.screenStream}
+              volume={p.screenOwner === 'me' ? 0 : screenVolume}
+              muted={p.screenOwner === 'me' ? true : screenMuted}
+              className="h-full w-full object-contain"
+            />
 
-          {/* Screen Status Badges & Host Controls */}
-          <div className="absolute left-3 top-3 z-20 flex flex-wrap items-center gap-2 pt-[env(safe-area-inset-top,0px)] pl-[env(safe-area-inset-left,0px)]">
-            <span className="flex items-center gap-1.5 rounded-full bg-sakura-500 px-3 py-1 text-xs font-extrabold text-white shadow-lg">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-white" />
-              {p.screenOwner === 'me' ? 'You are sharing' : `LIVE • ${p.sharerName}'s Screen`}
-            </span>
-            <span className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold backdrop-blur-md shadow ${p.hasScreenAudio ? 'bg-black/70 text-emerald-300 border border-emerald-500/30' : 'bg-black/70 text-amber-300 border border-amber-500/30'}`}>
-              {p.hasScreenAudio ? <Volume2 size={12} /> : <VolumeX size={12} />}
-              {p.hasScreenAudio ? 'Stereo Audio' : 'No Audio'}
-            </span>
-            {p.screenOwner === 'me' && (
-              <button
-                onClick={p.onStopScreen}
-                className="flex items-center gap-1.5 rounded-full bg-black/75 hover:bg-sakura-600 text-white border border-white/20 px-3 py-1 text-xs font-bold backdrop-blur-md shadow transition active:scale-95"
-                title="Stop sharing your screen"
-              >
-                <MonitorOff size={12} />
-                <span>Stop Sharing</span>
-              </button>
-            )}
+            {/* Screen Status Badges, Host Controls & Audio Warning */}
+            <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-col items-start gap-2 pt-[env(safe-area-inset-top,0px)] pl-[env(safe-area-inset-left,0px)]">
+              {screenHeaderContent}
+            </div>
           </div>
-
-          {/* Host Audio Warning Notice (if no audio captured) */}
-          {p.screenOwner === 'me' && p.screenAudioWarning && (
-            <div className="absolute top-12 left-3 right-3 z-20 max-w-md pointer-events-none pt-[env(safe-area-inset-top,0px)] pl-[env(safe-area-inset-left,0px)]">
-              <div className="text-xs text-amber-200/95 bg-black/85 backdrop-blur-md border border-amber-500/40 rounded-xl p-2.5 shadow-xl pointer-events-auto flex items-start gap-2">
-                <span className="shrink-0 text-sm">💡</span>
-                <p className="flex-1">{p.screenAudioWarning}</p>
+        ) : (
+          <div
+            data-host-preview-paused="true"
+            data-host-preview-layout="stacked"
+            className="absolute inset-0 flex flex-col bg-gradient-to-b from-ink-950 via-ink-900 to-black"
+          >
+            {/* Host status, Stop Sharing, and audio warning stack in-flow above the paused card so they cannot overlap at any Stage width */}
+            <div className="pointer-events-none z-20 shrink-0 px-3 pt-3">
+              <div className="flex flex-col items-start gap-2 pt-[env(safe-area-inset-top,0px)] pl-[env(safe-area-inset-left,0px)]">
+                {screenHeaderContent}
               </div>
             </div>
-          )}
-        </div>
+
+            <div className="z-10 flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-2 pb-12 text-center">
+              <div className="my-auto mx-auto max-w-md space-y-2">
+                <div className="flex items-center justify-center gap-2 text-white">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sakura-500/15 text-sakura-300 ring-1 ring-sakura-400/30">
+                    <MonitorUp size={16} aria-hidden="true" />
+                  </span>
+                  <h3 className="font-display text-base font-bold sm:text-lg">
+                    Sharing your screen live
+                  </h3>
+                </div>
+                <p className="text-xs text-paper/75 sm:text-sm">
+                  Self-preview is off to keep your device smooth. Viewers still see your screen{p.hasScreenAudio ? ' and hear audio' : ''}.
+                </p>
+                <div className="flex justify-center pt-1">
+                  <button
+                    ref={showPreviewBtnRef}
+                    type="button"
+                    onClick={handleShowHostPreview}
+                    data-host-preview-toggle="show"
+                    title="Show local live self-preview"
+                    className="inline-flex min-h-[36px] items-center justify-center gap-2 rounded-full border border-white/25 bg-white/10 px-4 py-1.5 text-xs font-bold text-white shadow transition hover:bg-white/15 active:scale-95 focus-visible:outline-2 focus-visible:outline-lantern-400 sm:px-5 sm:py-2"
+                  >
+                    <Eye size={15} aria-hidden="true" />
+                    <span>Show live preview</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )
       )}
 
       {/* Top Right Controls: Accessible Fullscreen Button (Mobile & Desktop) */}
       {(hasContent || p.isFs) && (
         <div className="absolute right-3 top-3 z-30 flex items-center gap-2 pt-[env(safe-area-inset-top,0px)] pr-[env(safe-area-inset-right,0px)]">
           <button
+            type="button"
             onClick={p.onFs}
-            className="flex items-center gap-1.5 rounded-full bg-black/75 hover:bg-black text-white border border-white/25 px-3 py-1.5 text-xs font-bold backdrop-blur-md shadow-lg transition active:scale-95"
+            className={`flex items-center gap-1.5 rounded-full hover:bg-black text-white border border-white/25 px-3 py-1.5 text-xs font-bold shadow-lg transition active:scale-95 ${
+              isLocalScreenHost ? 'bg-black/90' : 'bg-black/75 backdrop-blur-md'
+            }`}
             aria-label={p.isFs ? 'Exit fullscreen' : 'Fullscreen'}
             title={p.isFs ? 'Exit fullscreen' : 'Enter fullscreen'}
           >

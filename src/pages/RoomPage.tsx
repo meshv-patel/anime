@@ -40,7 +40,7 @@ export default function RoomPage() {
   const profile = loadProfile();
   if (!isValidRoomId(roomId)) return <Fail msg="That room link is not valid." />;
   if (!profile) return <Navigate to={`/start?join=${roomId}`} replace />;
-  return <RoomView roomId={roomId} profile={profile} />;
+  return <RoomView key={roomId} roomId={roomId} profile={profile} />;
 }
 
 function Fail({ msg }: { msg: string }) {
@@ -253,7 +253,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
 
   return (
     <div className={`relative mx-auto ${isFs ? 'p-0 m-0 max-w-none' : 'max-w-[1500px] px-3 pb-10 pt-3 sm:px-5'}`}>
-      <SeasonalAtmosphere />
+      <SeasonalAtmosphere paused={isScreenSharing} />
       {/* Persistent voice-chat audio receivers mounted outside fullscreen-hidden layout */}
       <RemoteAudioReceivers
         media={session.media}
