@@ -316,19 +316,42 @@ class HostKeyStore {
 
     if (typeof indexedDB !== 'undefined') {
       const db = await this.openDb();
-      const tx = db.transaction('keys', 'readwrite');
-      const store = tx.objectStore('keys');
-      const req = store.get(roomId);
-      const existing = await new Promise<any>((res, rej) => {
-        req.onsuccess = () => res(req.result);
-        req.onerror = () => rej(req.error);
+      const idbCleared = await new Promise<boolean>((resolve, reject) => {
+        let settled = false;
+        let deleted = false;
+        const finishResolve = (val: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB transaction aborted')));
+        };
+
+        const tx = db.transaction('keys', 'readwrite');
+        tx.oncomplete = () => finishResolve(deleted);
+        tx.onerror = () => finishReject(tx.error ?? new Error('IndexedDB transaction error'));
+        tx.onabort = () => finishReject(tx.error ?? new Error('IndexedDB transaction aborted'));
+
+        const store = tx.objectStore('keys');
+        const req = store.get(roomId);
+        req.onsuccess = () => {
+          const existing = req.result;
+          if (existing?.publicKeyStr === expected) {
+            deleted = true;
+            const delReq = store.delete(roomId);
+            delReq.onerror = () => {
+              deleted = false;
+              finishReject(delReq.error ?? tx.error ?? new Error('IndexedDB delete failed'));
+            };
+          }
+        };
+        req.onerror = () => finishReject(req.error ?? tx.error ?? new Error('IndexedDB read failed'));
       });
-      if (existing?.publicKeyStr === expected) {
-        store.delete(roomId);
-        await new Promise<void>((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+      if (idbCleared) {
         cleared = true;
-      } else {
-        await new Promise<void>((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
       }
     }
     return cleared;

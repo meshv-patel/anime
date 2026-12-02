@@ -57,6 +57,49 @@ function checkBingoCompleted(marks: number[]): boolean {
 }
 
 // ── Local Demo Store Implementation (localStorage) ──
+function normalizePredictionOptions(
+  options: Array<{ id: string; text: string }>
+): Array<{ id: string; text: string }> {
+  if (!Array.isArray(options) || options.length < 2) {
+    throw new Error('Prediction must have at least 2 options');
+  }
+  if (options.length > 10) {
+    throw new Error('Prediction cannot have more than 10 options');
+  }
+  const normalized: Array<{ id: string; text: string }> = [];
+  const seenIds = new Set<string>();
+  const seenTexts = new Set<string>();
+  for (const opt of options) {
+    if (!opt || typeof opt !== 'object') {
+      throw new Error('Each option must be an object with non-empty id and text');
+    }
+    const id = typeof opt.id === 'string' ? opt.id.trim() : '';
+    const text = typeof opt.text === 'string' ? opt.text.trim() : '';
+    if (!id || !text) {
+      throw new Error('Each option must have non-empty id and text');
+    }
+    if (seenIds.has(id.toLowerCase())) {
+      throw new Error('Option IDs must be unique');
+    }
+    if (seenTexts.has(text.toLowerCase())) {
+      throw new Error('Option text labels must be distinct');
+    }
+    seenIds.add(id.toLowerCase());
+    seenTexts.add(text.toLowerCase());
+    normalized.push({ id, text });
+  }
+  return normalized;
+}
+
+function matchesChoiceOption(
+  options: Array<{ id: string; text: string }>,
+  candidate: string
+): boolean {
+  const target = candidate.trim();
+  if (!target) return false;
+  return options.some((o) => o.text.trim() === target || o.id.trim() === target);
+}
+
 class LocalGamesStore implements GamesStore {
   private gk = (r: string) => `at_bg_game_${r}`;
   private bk = (g: string) => `at_bg_boards_${g}`;
@@ -262,41 +305,14 @@ class LocalGamesStore implements GamesStore {
     if (!question || !question.trim()) {
       throw new Error('Question must not be empty');
     }
-    if (kind === 'choice') {
-      if (!Array.isArray(options) || options.length < 2) {
-        throw new Error('Prediction must have at least 2 options');
-      }
-      if (options.length > 10) {
-        throw new Error('Prediction cannot have more than 10 options');
-      }
-      const seenIds = new Set<string>();
-      const seenTexts = new Set<string>();
-      for (const opt of options) {
-        if (!opt || typeof opt !== 'object') {
-          throw new Error('Each option must be an object with non-empty id and text');
-        }
-        const id = typeof opt.id === 'string' ? opt.id.trim() : '';
-        const text = typeof opt.text === 'string' ? opt.text.trim() : '';
-        if (!id || !text) {
-          throw new Error('Each option must have non-empty id and text');
-        }
-        if (seenIds.has(id.toLowerCase())) {
-          throw new Error('Option IDs must be unique');
-        }
-        if (seenTexts.has(text.toLowerCase())) {
-          throw new Error('Option text labels must be distinct');
-        }
-        seenIds.add(id.toLowerCase());
-        seenTexts.add(text.toLowerCase());
-      }
-    }
+    const normalizedOptions = kind === 'choice' ? normalizePredictionOptions(options) : [];
     const preds = await this.getPredictions(roomId);
     const newPred: Prediction = {
       id: uid(),
       roomId,
       question: question.trim(),
       kind,
-      options: kind === 'choice' ? options : [],
+      options: normalizedOptions,
       status: 'open',
       deadlineAt: deadlineAt ?? null,
       episodeTimestamp: episodeTimestamp ?? null,
@@ -334,8 +350,7 @@ class LocalGamesStore implements GamesStore {
     if (!cleanAnswer) throw new Error('Answer must not be empty');
 
     if (pred.kind === 'choice') {
-      const match = pred.options.some((o) => o.text === cleanAnswer || o.id === cleanAnswer);
-      if (!match) {
+      if (!matchesChoiceOption(pred.options, cleanAnswer)) {
         throw new Error(`Submitted answer "${cleanAnswer}" does not match any registered option`);
       }
     }
@@ -436,17 +451,14 @@ class LocalGamesStore implements GamesStore {
       throw new Error('Winning option must not be empty');
     }
     if (pred.kind === 'choice') {
-      const exists = pred.options.some(
-        (o) => o.text.trim() === trimmedWin || o.id.trim() === trimmedWin
-      );
-      if (!exists) {
+      if (!matchesChoiceOption(pred.options, trimmedWin)) {
         throw new Error('Winning option does not match any registered prediction option');
       }
     }
     const updated: Prediction = {
       ...pred,
       status: 'resolved',
-      winningOption: winningOption.trim(),
+      winningOption: trimmedWin,
       resolvedAt: Date.now()
     };
     preds[idx] = updated;
@@ -457,7 +469,7 @@ class LocalGamesStore implements GamesStore {
     const scores = await this.getLeaderboard(pred.roomId);
 
     for (const a of answers) {
-      a.isCorrect = doesPredictionAnswerMatch(a.answer, winningOption, pred.kind, pred.options);
+      a.isCorrect = doesPredictionAnswerMatch(a.answer, trimmedWin, pred.kind, pred.options);
       if (a.isCorrect) {
         const sc = scores.find((s) => s.userId === a.userId);
         if (sc) {

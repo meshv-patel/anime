@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { Route, Routes } from 'react-router-dom';
+import { StaticRouter } from 'react-router-dom/server';
 import { EmaPanel, executeEmaManualRefresh } from '../src/components/EmaPanel';
 import { BingoGameView } from '../src/components/BingoPanel';
 import { attachRemoteAudioStream, RemoteAudioReceivers, type AudioElementLike } from '../src/components/MediaDock';
@@ -22,6 +24,7 @@ import {
   selectCurrentBingoGame,
 } from '../src/lib/roomUi';
 import { hostKeyStore } from '../src/lib/security';
+import RoomPage from '../src/pages/RoomPage';
 import type { BingoBoard, BingoGame, Peer, PlayerScore, Prediction, PredictionAnswer, RoomInfo } from '../src/lib/types';
 import { clearHostKeyPair, getHostKeyPair, resolveExpectedHostPublicKey, setHostKeyPair } from '../src/realtime/roomApi';
 import { LiveGamesStore } from '../src/services/gamesStore';
@@ -348,6 +351,123 @@ async function run() {
     assert.equal(getHostKeyPair(legacyRid)?.publicKeyStr, 'legacy-pub-1');
     assert.equal(await clearHostKeyPair(legacyRid, legacyResolved!), true);
     assert.equal(getHostKeyPair(legacyRid), null);
+  });
+
+  await checkAsync('HostKeyStore.clearKey settles cleanly on IndexedDB abort and preserves expected-key safety', async () => {
+    const prevIdb = (globalThis as any).indexedDB;
+    const idbRecords = new Map<string, any>();
+
+    type Scenario = 'complete' | 'abort-before-get' | 'abort-after-delete';
+    let scenario: Scenario = 'complete';
+    let txAbortError: Error | null = null;
+    let deleteCallCount = 0;
+
+    (globalThis as any).indexedDB = {
+      open: () => {
+        const req: any = {
+          result: {
+            objectStoreNames: { contains: () => true },
+            transaction: () => {
+              const tx: any = {
+                error: txAbortError,
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                objectStore: () => ({
+                  get: (key: string) => {
+                    const getReq: any = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      if (scenario === 'abort-before-get') {
+                        tx.error = txAbortError;
+                        tx.onabort?.();
+                        // Duplicate event firing must remain safe and settle only once
+                        tx.onerror?.();
+                        getReq.onerror?.();
+                        return;
+                      }
+                      getReq.result = idbRecords.get(key);
+                      getReq.onsuccess?.();
+                      queueMicrotask(() => {
+                        if (scenario === 'abort-after-delete') {
+                          tx.error = txAbortError;
+                          tx.onabort?.();
+                          tx.oncomplete?.();
+                        } else {
+                          tx.oncomplete?.();
+                        }
+                      });
+                    });
+                    return getReq;
+                  },
+                  delete: (key: string) => {
+                    deleteCallCount++;
+                    const delReq: any = { error: null, onerror: null };
+                    if (scenario === 'complete') {
+                      idbRecords.delete(key);
+                    }
+                    return delReq;
+                  }
+                })
+              };
+              return tx;
+            }
+          },
+          onsuccess: null,
+          onerror: null,
+          onupgradeneeded: null
+        };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      }
+    };
+
+    try {
+      const rid = 'room-idb-abort-test';
+
+      // 1. Mismatch in IDB must NOT call delete and returns false
+      scenario = 'complete';
+      idbRecords.set(rid, { roomId: rid, publicKeyStr: 'newer-idb-pub' });
+      assert.equal(await hostKeyStore.clearKey(rid, 'older-idb-pub'), false);
+      assert.equal(deleteCallCount, 0);
+      assert.equal(idbRecords.get(rid)?.publicKeyStr, 'newer-idb-pub');
+
+      // 2. Abort BEFORE request completes settles once via rejection without hanging
+      scenario = 'abort-before-get';
+      txAbortError = null;
+      await assert.rejects(() => hostKeyStore.clearKey(rid, 'newer-idb-pub'), /IndexedDB transaction aborted/);
+      assert.equal(deleteCallCount, 0);
+
+      // 3. Abort AFTER delete (before commit) rejects with tx.error and does not report deleted=true
+      scenario = 'abort-after-delete';
+      txAbortError = new Error('AbortError: quota/lifecycle abort');
+      await assert.rejects(() => hostKeyStore.clearKey(rid, 'newer-idb-pub'), /quota\/lifecycle abort/);
+      assert.equal(deleteCallCount, 1);
+
+      // 4. Confirmed host transfer isolates IDB abort cleanup failure cleanly
+      const xfer = await performHostTransfer({
+        roomId: rid,
+        currentUserId: 'user-a',
+        targetUserId: 'user-b',
+        getExpectedPublicKey: async () => 'newer-idb-pub',
+        clearHostKeyPair: (id, pub) => hostKeyStore.clearKey(id, pub),
+        transferHostRpc: async () => mkRoom('user-b', 5),
+        isLocalScreenSharing: () => false,
+        stopLocalScreen: () => {},
+        onRoomUpdated: () => {},
+        notifyRoomHostChanged: () => {}
+      });
+      assert.equal(xfer.room.hostId, 'user-b');
+      assert.equal(xfer.cleanupErrors.length, 1);
+      assert.ok(xfer.cleanupErrors[0].includes('quota/lifecycle abort'));
+
+      // 5. Normal IDB commit matching expected pubkey deletes cleanly and returns true
+      scenario = 'complete';
+      txAbortError = null;
+      assert.equal(await hostKeyStore.clearKey(rid, 'newer-idb-pub'), true);
+      assert.equal(idbRecords.has(rid), false);
+    } finally {
+      (globalThis as any).indexedDB = prevIdb;
+    }
   });
 
   console.log('\n3. P1 Bingo Lifecycle, Ordering, Winner Nickname & Rendering');
@@ -936,6 +1056,38 @@ async function run() {
     const autoIdx = panels.indexOf("handleSeasonChange('auto')");
     assert.ok(rgIdx !== -1 && autoIdx > rgIdx);
     assert.equal((panels.match(/role="radiogroup"/g) ?? []).length, 1);
+  });
+
+  check('RoomPage renders via SSR without Missing getServerSnapshot error', () => {
+    const prevLocalStorage = (globalThis as any).localStorage;
+    const lsMem: Record<string, string> = {
+      at_profile: JSON.stringify({ nickname: 'SsrTester', avatar: '🌸|#f4a6c0' })
+    };
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => lsMem[k] ?? null,
+      setItem: (k: string, v: string) => { lsMem[k] = v; },
+      removeItem: (k: string) => { delete lsMem[k]; }
+    };
+    try {
+      const ssrHtml = renderToStaticMarkup(
+        React.createElement(
+          StaticRouter,
+          { location: '/room/roomssrtest234567234' },
+          React.createElement(
+            Routes,
+            null,
+            React.createElement(Route, {
+              path: '/room/:roomId',
+              element: React.createElement(RoomPage)
+            })
+          )
+        )
+      );
+      assert.ok(ssrHtml.includes('Joining watch room'), `Unexpected SSR output: ${ssrHtml}`);
+      assert.ok(roomPage.includes('useSyncExternalStore(subscribeMedia, getMediaVersion, getMediaVersion)'));
+    } finally {
+      (globalThis as any).localStorage = prevLocalStorage;
+    }
   });
 
   check('Developer diagnostics/stubs removed from user UI and Lobby/Landing/SourceForm polish intact', () => {

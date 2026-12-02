@@ -90,7 +90,15 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const chat = useChat(session, profile, peers, chatVisible, !chatVisible, prefs);
   const rx = useReactions(session, peers, profile.nickname);
   const store = useRoomStore(roomId, session);
-  useSyncExternalStore((cb) => session?.media.subscribe(cb) ?? noopSub(), () => session?.media.version ?? 0);
+  const subscribeMedia = useCallback(
+    (cb: () => void) => session?.media.subscribe(cb) ?? noopSub(),
+    [session?.media]
+  );
+  const getMediaVersion = useCallback(
+    () => session?.media.version ?? 0,
+    [session?.media]
+  );
+  useSyncExternalStore(subscribeMedia, getMediaVersion, getMediaVersion);
 
   const setPrefs = (p: Prefs) => { setPrefsState(p); savePrefs(p); };
   const media = session?.media;

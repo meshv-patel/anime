@@ -264,5 +264,95 @@ check(
     choiceBoard.find((s) => s.userId === 'u-no') === undefined
 );
 
+// 10. Whitespace Option Text Normalization Across Create / Submit / Resolve
+console.log('\n10. Testing Choice Option Whitespace Normalization & Legacy Storage Parity');
+const spaceRoom = 'predroomopttrim12345';
+const paddedPred = await store.createPrediction(
+  spaceRoom,
+  'Who wins the domain clash?',
+  'choice',
+  [
+    { id: 'custom-opt-gojo', text: '  Gojo  ' },
+    { id: '  custom-opt-sukuna  ', text: '  Sukuna  ' }
+  ],
+  null,
+  null,
+  false,
+  15
+);
+check(
+  'createPrediction normalizes option text/id trimming while preserving casing and custom IDs',
+  paddedPred.options[0].id === 'custom-opt-gojo' &&
+    paddedPred.options[0].text === 'Gojo' &&
+    paddedPred.options[1].id === 'custom-opt-sukuna' &&
+    paddedPred.options[1].text === 'Sukuna'
+);
+
+let paddedLowerRejected = false;
+try {
+  await store.submitAnswer(paddedPred.id, spaceRoom, 'u-bad-case', 'BadCase', '🦊|#f4a6c0', 'gojo');
+} catch {
+  paddedLowerRejected = true;
+}
+check('Normalized choice option still rejects wrong-case answer (gojo != Gojo)', paddedLowerRejected);
+
+await store.submitAnswer(paddedPred.id, spaceRoom, 'u-p1', 'P1', '🌸|#f4a6c0', 'Gojo');
+await store.submitAnswer(paddedPred.id, spaceRoom, 'u-p2', 'P2', '⚡|#f4a6c0', '  Gojo  ');
+await store.submitAnswer(paddedPred.id, spaceRoom, 'u-p3', 'P3', '🍙|#f4a6c0', 'custom-opt-gojo');
+await store.submitAnswer(paddedPred.id, spaceRoom, 'u-p4', 'P4', '🐗|#f4a6c0', '  Sukuna  ');
+await store.lockPrediction(paddedPred.id);
+await store.revealPrediction(paddedPred.id);
+
+let paddedResolveLowerRejected = false;
+try {
+  await store.resolvePrediction(paddedPred.id, 'gojo');
+} catch {
+  paddedResolveLowerRejected = true;
+}
+check('Normalized choice option rejects wrong-case winningOption (gojo != Gojo)', paddedResolveLowerRejected);
+
+const resolvedPadded = await store.resolvePrediction(paddedPred.id, '  Gojo  ');
+const paddedBoard = await store.getLeaderboard(spaceRoom);
+check(
+  'resolvePrediction trims winningOption and scores exact, padded, and ID answers consistently',
+  resolvedPadded.winningOption === 'Gojo' &&
+    paddedBoard.find((s) => s.userId === 'u-p1')?.score === 15 &&
+    paddedBoard.find((s) => s.userId === 'u-p2')?.score === 15 &&
+    paddedBoard.find((s) => s.userId === 'u-p3')?.score === 15 &&
+    paddedBoard.find((s) => s.userId === 'u-p4') === undefined
+);
+
+// Verify legacy stored predictions with untrimmed option labels also work consistently
+const legacyPreds = JSON.parse(mockStorage.getItem(`at_preds_${spaceRoom}`) || '[]');
+legacyPreds.unshift({
+  id: 'legacy-untrimmed-pred',
+  roomId: spaceRoom,
+  question: 'Legacy padded option test',
+  kind: 'choice',
+  options: [
+    { id: 'leg-a', text: '  Nanami  ' },
+    { id: 'leg-b', text: '  Todo  ' }
+  ],
+  status: 'open',
+  deadlineAt: null,
+  episodeTimestamp: null,
+  isSpoiler: false,
+  pointsReward: 10,
+  createdBy: 'host',
+  createdAt: Date.now()
+});
+mockStorage.setItem('at_demo_rooms', JSON.stringify({ [spaceRoom]: { id: spaceRoom, hostId: 'host' } }));
+mockStorage.setItem(`at_preds_${spaceRoom}`, JSON.stringify(legacyPreds));
+
+const legacyAns = await store.submitAnswer('legacy-untrimmed-pred', spaceRoom, 'u-leg', 'LegacyUser', '🌸|#f4a6c0', 'Nanami');
+await store.lockPrediction('legacy-untrimmed-pred');
+await store.revealPrediction('legacy-untrimmed-pred');
+await store.resolvePrediction('legacy-untrimmed-pred', '  Nanami  ');
+const boardAfterLegacy = await store.getLeaderboard(spaceRoom);
+check(
+  'Legacy untrimmed choice options match trimmed submissions, resolution, and scoring',
+  legacyAns.answer === 'Nanami' && boardAfterLegacy.find((s) => s.userId === 'u-leg')?.score === 10
+);
+
 console.log(failed ? `\n${failed} Prediction test(s) FAILED` : '\nAll Episode Predictions tests PASSED!');
 process.exit(failed ? 1 : 0);
