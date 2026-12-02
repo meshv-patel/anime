@@ -83,8 +83,10 @@ check(
 // 3. Inspect Fullscreen CSS Fallback in Stage.tsx
 console.log('\n▶ [3] Validating CSS Fullscreen Fallback Styling in Stage.tsx');
 check(
-  'Stage applies fixed inset-0 z-50 h-[100dvh] w-screen max-w-[100vw] rounded-none when p.isFs is true',
-  stageFile.includes("p.isFs") && stageFile.includes("'fixed inset-0 z-50 h-[100dvh] w-screen max-w-[100vw] rounded-none'")
+  'Stage applies fixed inset-0 z-50 rounded-none without conflicting h-[100dvh]/w-screen/overflow-hidden when p.isFs is true',
+  stageFile.includes("p.isFs") &&
+  stageFile.includes("'fixed inset-0 z-50 rounded-none'") &&
+  !stageFile.includes("h-[100dvh] w-screen max-w-[100vw]")
 );
 
 check(
@@ -108,9 +110,33 @@ check(
 );
 
 check(
-  'useFullscreen locks body and documentElement scroll during fallback fullscreen',
-  fsFile.includes("document.body.style.overflow = 'hidden'") &&
-  fsFile.includes("document.documentElement.style.overflow = 'hidden'")
+  'useFullscreen avoids any dependency-less per-render effect and detects removal via MutationObserver + requestAnimationFrame',
+  !/\n  use(?:IsomorphicLayout|Layout)?Effect\(\(\) => \{[\s\S]*?\n  \}\);/.test(fsFile) &&
+  !fsFile.includes('if (fallbackFs && !ref.current)') &&
+  fsFile.includes('MutationObserver') &&
+  fsFile.includes('requestAnimationFrame') &&
+  fsFile.includes('cancelAnimationFrame')
+);
+
+check(
+  'useFullscreen applies explicit, idempotent reversible body scroll lock preserving CSS priorities without html overflow clipping',
+  fsFile.includes("body.style.overflow = 'hidden'") &&
+  fsFile.includes("body.style.position = 'fixed'") &&
+  !fsFile.includes("document.documentElement.style.overflow = 'hidden'") &&
+  fsFile.includes('captureInlineStyles') &&
+  fsFile.includes('restoreInlineStyles') &&
+  fsFile.includes('getPropertyPriority') &&
+  fsFile.includes('releaseSessionStyles')
+);
+
+check(
+  'useFullscreen guards concurrent native requests with operation tokens and post-await mount checks',
+  fsFile.includes('nativeOpTokenRef') &&
+  fsFile.includes('pendingNativeKindRef') &&
+  fsFile.includes('if (!mountedRef.current)') &&
+  fsFile.includes('fsEl() === el') &&
+  fsFile.includes("'fullscreenerror'") &&
+  fsFile.includes("'webkitfullscreenerror'")
 );
 
 check(
@@ -130,7 +156,7 @@ check(
 
 check(
   'useFullscreen catches native fullscreen rejection and activates CSS fallback',
-  fsFile.includes('setFallbackFs(true)')
+  fsFile.includes('enterFallback') && fsFile.includes('setFallbackFs(true)')
 );
 
 check(
@@ -145,8 +171,8 @@ const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'ut
 const roomPage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/RoomPage.tsx'), 'utf-8');
 
 check(
-  'ControlBar renders desktop/bottom fullscreen control via p.fsSupported',
-  cbFile.includes('p.fsSupported &&') && cbFile.includes('p.onFs')
+  'ControlBar hides duplicate bottom fullscreen control below sm while keeping desktop sm:grid placement',
+  cbFile.includes('p.fsSupported &&') && cbFile.includes('p.onFs') && cbFile.includes('icon-btn hidden sm:grid')
 );
 
 check(
@@ -160,15 +186,60 @@ check(
 );
 
 check(
-  'RoomPage suppresses surrounding UI (header, aside, panels) when fullscreen is active',
-  roomPage.includes('!isFs && (') && roomPage.includes("isFs ? 'p-0 m-0 max-w-none'")
+  'RoomPage suppresses surrounding UI (header, aside, panels) and ancestor relative z-10 stacking context when fullscreen is active',
+  roomPage.includes('!isFs && (') &&
+  roomPage.includes("isFs ? 'p-0 m-0 max-w-none'") &&
+  roomPage.includes("${isFs ? '' : 'relative z-10 '}grid")
 );
 
 // 6. Real Mounted React Behavioral Tests for Host Self-Preview & Guest Flows
-import React from 'react';
+import React, { useMemo, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Stage } from '../src/components/Stage';
+import { useFullscreen } from '../src/hooks/useFullscreen';
+
+interface MockMutationObserverEntry {
+  target: MockNode;
+  callback: (records: any[], observer: MockMutationObserver) => void;
+  observer: MockMutationObserver;
+  queued: boolean;
+}
+
+const activeMutationObservers = new Set<MockMutationObserverEntry>();
+
+function notifyMutationObserversForNode(parent: MockNode) {
+  for (const entry of activeMutationObservers) {
+    if (entry.target === parent || entry.target.contains(parent)) {
+      if (!entry.queued) {
+        entry.queued = true;
+        queueMicrotask(() => {
+          entry.queued = false;
+          if (activeMutationObservers.has(entry)) {
+            entry.callback([{ type: 'childList', target: parent }], entry.observer);
+          }
+        });
+      }
+    }
+  }
+}
+
+class MockMutationObserver {
+  private entry: MockMutationObserverEntry | null = null;
+  constructor(private cb: (records: any[], observer: MockMutationObserver) => void) {}
+  observe(target: MockNode) {
+    this.disconnect();
+    this.entry = { target, callback: this.cb, observer: this, queued: false };
+    activeMutationObservers.add(this.entry);
+  }
+  disconnect() {
+    if (this.entry) {
+      activeMutationObservers.delete(this.entry);
+      this.entry = null;
+    }
+  }
+  takeRecords() { return []; }
+}
 
 class MockNode {
   nodeType: number;
@@ -214,6 +285,7 @@ class MockNode {
     const idx = ref ? this.childNodes.indexOf(ref) : -1;
     if (idx === -1) this.childNodes.push(child);
     else this.childNodes.splice(idx, 0, child);
+    notifyMutationObserversForNode(this);
     return child;
   }
 
@@ -222,8 +294,19 @@ class MockNode {
     if (idx !== -1) {
       this.childNodes.splice(idx, 1);
       child.parentNode = null;
+      notifyMutationObserversForNode(this);
     }
     return child;
+  }
+
+  get isConnected(): boolean {
+    if (this.nodeType === 9) return true;
+    let cur: MockNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   contains(other: MockNode | null): boolean {
@@ -272,13 +355,12 @@ class MockNode {
         if (l.capture) l.fn.call(path[i], evt);
       }
     }
-    if (evt.bubbles && !stopped) {
-      for (let i = 0; i < path.length && !stopped; i++) {
-        evt.currentTarget = path[i];
-        evt.eventPhase = i === 0 ? 2 : 3;
-        for (const l of [...(path[i].listeners.get(evt.type) ?? [])]) {
-          if (!l.capture) l.fn.call(path[i], evt);
-        }
+    for (let i = 0; i < path.length && !stopped; i++) {
+      if (i > 0 && !evt.bubbles) break;
+      evt.currentTarget = path[i];
+      evt.eventPhase = i === 0 ? 2 : 3;
+      for (const l of [...(path[i].listeners.get(evt.type) ?? [])]) {
+        if (!l.capture) l.fn.call(path[i], evt);
       }
     }
     return !evt.defaultPrevented;
@@ -376,6 +458,11 @@ class MockDocument extends MockNode {
   documentElement: MockElement;
   defaultView: any = null;
   _activeElement: MockElement | null = null;
+  fullscreenElement: MockElement | null = null;
+  webkitFullscreenElement: MockElement | null = null;
+  fullscreenEnabled: boolean | undefined = true;
+  webkitFullscreenEnabled: boolean | undefined = undefined;
+  exitFullscreenCalls = 0;
 
   constructor() {
     super(9, null as any);
@@ -384,6 +471,13 @@ class MockDocument extends MockNode {
     this.body = new MockElement('body', this);
     this.documentElement.appendChild(this.body);
     this.appendChild(this.documentElement);
+  }
+
+  async exitFullscreen() {
+    this.exitFullscreenCalls++;
+    this.fullscreenElement = null;
+    this.webkitFullscreenElement = null;
+    this.dispatchEvent({ type: 'fullscreenchange', bubbles: false, cancelable: false });
   }
 
   createElement(tag: string) { return new MockElement(tag, this); }
@@ -469,8 +563,23 @@ async function runBehavioralTests() {
     Element: MockElement,
     Node: MockNode,
     Document: MockDocument,
-    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
+    scrollX: 0,
+    scrollY: 0,
+    scrollToCalls: [] as Array<{ x: number; y: number }>,
+    scrollTo(x: number, y: number) {
+      win.scrollX = x;
+      win.scrollY = y;
+      win.scrollToCalls.push({ x, y });
+    },
+    addEventListener(type: string, fn: (e: any) => void, opts?: boolean | { capture?: boolean }) {
+      doc.addEventListener(type, fn, opts);
+    },
+    removeEventListener(type: string, fn: (e: any) => void, opts?: boolean | { capture?: boolean }) {
+      doc.removeEventListener(type, fn, opts);
+    },
+    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 16),
     cancelAnimationFrame: (id: any) => clearTimeout(id),
+    MutationObserver: MockMutationObserver,
     matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     navigator: { userAgent: 'node-test' },
@@ -489,6 +598,7 @@ async function runBehavioralTests() {
     Element: (globalThis as any).Element,
     Node: (globalThis as any).Node,
     Document: (globalThis as any).Document,
+    MutationObserver: (globalThis as any).MutationObserver,
     getComputedStyle: (globalThis as any).getComputedStyle,
     requestAnimationFrame: (globalThis as any).requestAnimationFrame,
     cancelAnimationFrame: (globalThis as any).cancelAnimationFrame,
@@ -506,6 +616,7 @@ async function runBehavioralTests() {
     Element: MockElement,
     Node: MockNode,
     Document: MockDocument,
+    MutationObserver: MockMutationObserver,
     getComputedStyle: win.getComputedStyle,
     requestAnimationFrame: win.requestAnimationFrame,
     cancelAnimationFrame: win.cancelAnimationFrame,
@@ -791,6 +902,758 @@ async function runBehavioralTests() {
 
     await React.act(async () => {
       root.unmount();
+    });
+
+    console.log('\n▶ [7] Behavioral Fullscreen, iPhone CSS Fallback & Lifecycle Tests (Simulated DOM)');
+
+    const waitNextFrame = () => new Promise<void>((resolve) => setTimeout(resolve, 60));
+
+    function FullscreenHarness({
+      stream,
+      renderStage = true,
+      refVersion = 0,
+      onToggleReady,
+      onRender
+    }: {
+      stream: MediaStream;
+      renderStage?: boolean;
+      refVersion?: number;
+      onToggleReady?: (toggleFn: () => Promise<void>) => void;
+      onRender?: () => void;
+    }) {
+      onRender?.();
+      const targetNodeRef = useRef<HTMLDivElement | null>(null);
+      const stageRef = useMemo<React.RefObject<HTMLDivElement>>(
+        () => ({
+          get current() { return targetNodeRef.current; },
+          set current(v) { (targetNodeRef as React.MutableRefObject<HTMLDivElement | null>).current = v; }
+        }),
+        [refVersion]
+      );
+      const fs = useFullscreen(stageRef);
+      onToggleReady?.(fs.toggle);
+
+      return React.createElement(
+        'div',
+        {
+          'data-harness-fs': String(fs.isFs),
+          'data-harness-fallback': String(fs.isFallback),
+          'data-harness-supported': String(fs.supported)
+        },
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-external-toggle': 'true',
+            onClick: () => { void fs.toggle(); }
+          },
+          fs.isFs ? 'Exit external' : 'Enter external'
+        ),
+        renderStage
+          ? React.createElement(
+              Stage,
+              mkProps({
+                stageRef,
+                screenOwner: 'host-peer-1',
+                sharerName: 'Senpai',
+                isHost: false,
+                screenStream: stream,
+                hasScreenAudio: true,
+                screenAudioWarning: null,
+                isFs: fs.isFs,
+                fsSupported: fs.supported,
+                onFs: () => { void fs.toggle(); }
+              })
+            )
+          : null
+      );
+    }
+
+    // 7a. Mobile duplicate control prevention: ControlBar button hidden below sm, top-right Stage button active
+    const mobileButtonsContainer = doc.createElement('div');
+    doc.body.appendChild(mobileButtonsContainer);
+    const mobileRoot = createRoot(mobileButtonsContainer as any);
+    const fsStream = createMockMediaStream();
+
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(FullscreenHarness, { stream: fsStream.stream })
+        )
+      );
+    });
+
+    const allFsBtns = findElements(
+      mobileButtonsContainer,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Fullscreen'
+    );
+    const visibleMobileFsBtns = allFsBtns.filter((el) => !el.className.split(/\s+/).includes('hidden'));
+    const hiddenMobileFsBtns = allFsBtns.filter(
+      (el) => el.className.split(/\s+/).includes('hidden') && el.className.split(/\s+/).includes('sm:grid')
+    );
+    check(
+      'Mobile (< sm) keeps only one visible fullscreen button while preserving desktop sm:grid ControlBar button',
+      allFsBtns.length === 2 && visibleMobileFsBtns.length === 1 && hiddenMobileFsBtns.length === 1
+    );
+
+    // 7b. Fallback entry while scrolled to 340 + repeated effect setup/cleanup must not overwrite saved scroll position
+    doc.body.style.overflow = 'auto';
+    doc.body.style.position = '';
+    doc.documentElement.style.overscrollBehavior = 'contain';
+    win.scrollX = 0;
+    win.scrollY = 340;
+    win.scrollToCalls = [];
+    doc.fullscreenElement = null;
+    doc.fullscreenEnabled = false;
+
+    await React.act(async () => {
+      visibleMobileFsBtns[0].click();
+    });
+
+    const harnessNode = findElements(mobileButtonsContainer, (el) => el.hasAttribute('data-harness-fs'))[0];
+    const stageEl = findElements(mobileButtonsContainer, (el) => el.className.includes('bg-black') && el.className.includes('group'))[0];
+    const previewVideo = findElements(mobileButtonsContainer, (el) => el.getAttribute('data-screen-preview-video') === 'true')[0];
+    const visibleExitBtns = findElements(
+      mobileButtonsContainer,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden')
+    );
+
+    check(
+      'iPhone fallback activates under StrictMode when native fullscreen is unavailable and applies fixed Stage + lock',
+      harnessNode.getAttribute('data-harness-fs') === 'true' &&
+      harnessNode.getAttribute('data-harness-fallback') === 'true' &&
+      stageEl.className.includes('fixed inset-0 z-50 rounded-none') &&
+      !stageEl.className.includes('h-[100dvh]') &&
+      !stageEl.className.includes('overflow-hidden') &&
+      Boolean(previewVideo) &&
+      previewVideo.srcObject === fsStream.stream &&
+      visibleExitBtns.length === 1 &&
+      doc.body.style.overflow === 'hidden' &&
+      doc.body.style.position === 'fixed' &&
+      doc.documentElement.style.overscrollBehavior === 'none'
+    );
+
+    // Trigger repeated setup -> cleanup -> re-setup of lock effect while fallback remains active and win.scrollY is 0
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(FullscreenHarness, { stream: fsStream.stream, refVersion: 1 })
+        )
+      );
+    });
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(FullscreenHarness, { stream: fsStream.stream, refVersion: 2 })
+        )
+      );
+    });
+    check(
+      'Repeated effect setup/cleanup while fallback is active keeps lock engaged and does not restore scroll prematurely',
+      harnessNode.getAttribute('data-harness-fallback') === 'true' &&
+      doc.body.style.overflow === 'hidden' &&
+      doc.body.style.position === 'fixed' &&
+      win.scrollY === 0
+    );
+
+    // 7c. Fallback exit restores original scroll position (340) and exact original inline styles
+    await React.act(async () => {
+      findElements(
+        mobileButtonsContainer,
+        (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden')
+      )[0].click();
+    });
+
+    check(
+      'Exiting fallback after repeated effect setup/cleanup still restores original scrollY (340) and inline styles',
+      harnessNode.getAttribute('data-harness-fs') === 'false' &&
+      harnessNode.getAttribute('data-harness-fallback') === 'false' &&
+      doc.body.style.overflow === 'auto' &&
+      doc.body.style.position === '' &&
+      doc.body.style.top === undefined &&
+      doc.documentElement.style.overscrollBehavior === 'contain' &&
+      doc.documentElement.style.overflow === undefined &&
+      win.scrollY === 340
+    );
+
+    // 7d. CSS priority preservation check on style capture/restore (simulating real CSSStyleDeclaration setProperty/getPropertyPriority)
+    const priorityContainer = doc.createElement('div');
+    doc.body.appendChild(priorityContainer);
+    const priorityRoot = createRoot(priorityContainer as any);
+    const priorityState: Record<string, { val: string; prio: string }> = {
+      overflow: { val: 'scroll', prio: 'important' }
+    };
+    const origBodyStyle = doc.body.style;
+    const prioCalls: Array<{ op: string; k: string; v?: string; p?: string }> = [];
+    doc.body.style = {
+      get overflow() { return priorityState.overflow?.val ?? ''; },
+      set overflow(v: string) { priorityState.overflow = { val: v, prio: '' }; },
+      getPropertyValue: (k: string) => priorityState[k]?.val ?? '',
+      getPropertyPriority: (k: string) => priorityState[k]?.prio ?? '',
+      setProperty: (k: string, v: string, p = '') => {
+        prioCalls.push({ op: 'set', k, v, p });
+        priorityState[k] = { val: v, prio: p };
+      },
+      removeProperty: (k: string) => {
+        prioCalls.push({ op: 'rm', k });
+        delete priorityState[k];
+        return '';
+      }
+    };
+    try {
+      await React.act(async () => {
+        priorityRoot.render(React.createElement(FullscreenHarness, { stream: fsStream.stream }));
+      });
+      await React.act(async () => {
+        findElements(priorityContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+      });
+      await React.act(async () => {
+        findElements(priorityContainer, (el) => el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+      });
+      check(
+        'Fallback exit restores original CSS !important priority and value on pre-styled properties',
+        priorityState.overflow?.val === 'scroll' &&
+        priorityState.overflow?.prio === 'important' &&
+        prioCalls.some((c) => c.op === 'set' && c.k === 'overflow' && c.v === 'scroll' && c.p === 'important')
+      );
+      await React.act(async () => {
+        priorityRoot.unmount();
+      });
+    } finally {
+      doc.body.style = origBodyStyle;
+      priorityContainer.parentNode?.removeChild(priorityContainer);
+    }
+
+    // 7e. Transient null ref followed by reattachment does NOT prematurely exit fallback
+    win.scrollY = 215;
+    await React.act(async () => {
+      findElements(mobileButtonsContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    check('Fallback entered at scrollY=215 before transient null ref check', harnessNode.getAttribute('data-harness-fallback') === 'true');
+
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(React.StrictMode, null, React.createElement(FullscreenHarness, { stream: fsStream.stream, renderStage: false }))
+      );
+    });
+    // Reattach Stage immediately before the scheduled absence-check animation frame runs
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(React.StrictMode, null, React.createElement(FullscreenHarness, { stream: fsStream.stream, renderStage: true }))
+      );
+    });
+    await React.act(async () => {
+      await waitNextFrame();
+    });
+    check(
+      'Transient null ref followed by reattachment cancels absence check and keeps fallback active',
+      harnessNode.getAttribute('data-harness-fs') === 'true' &&
+      harnessNode.getAttribute('data-harness-fallback') === 'true' &&
+      doc.body.style.overflow === 'hidden' &&
+      doc.body.style.position === 'fixed'
+    );
+
+    // 7f. Genuine permanent Stage unmount detects DOM removal and releases scroll lock cleanly
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(React.StrictMode, null, React.createElement(FullscreenHarness, { stream: fsStream.stream, renderStage: false }))
+      );
+    });
+    await React.act(async () => {
+      await waitNextFrame();
+    });
+    check(
+      'Genuine Stage removal while RoomView stays mounted releases scroll lock and restores styles & scrollY (215)',
+      harnessNode.getAttribute('data-harness-fs') === 'false' &&
+      harnessNode.getAttribute('data-harness-fallback') === 'false' &&
+      doc.body.style.overflow === 'auto' &&
+      doc.body.style.position === '' &&
+      doc.documentElement.style.overscrollBehavior === 'contain' &&
+      win.scrollY === 215
+    );
+
+    // 7g. Hook unmount cleanup while fallback active + repeated cleanup harmlessness
+    await React.act(async () => {
+      mobileRoot.render(
+        React.createElement(React.StrictMode, null, React.createElement(FullscreenHarness, { stream: fsStream.stream, renderStage: true }))
+      );
+    });
+    win.scrollY = 250;
+    await React.act(async () => {
+      findElements(mobileButtonsContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    const scrollCallsBeforeUnmount = win.scrollToCalls.length;
+    await React.act(async () => {
+      mobileRoot.unmount();
+    });
+    // Mutate after unmount & verify no queued async tasks touch styles or scroll
+    doc.body.style.overflow = 'clip';
+    await React.act(async () => {
+      await waitNextFrame();
+    });
+    check(
+      'Unmount cleanup (running mount-tracker + lock cleanups) idempotently restores styles with zero scroll jump and no post-unmount writes',
+      doc.body.style.overflow === 'clip' &&
+      doc.body.style.position === '' &&
+      doc.body.style.top === undefined &&
+      doc.documentElement.style.overscrollBehavior === 'contain' &&
+      win.scrollToCalls.length === scrollCallsBeforeUnmount
+    );
+    doc.body.style.overflow = 'auto';
+
+    // 7h. Concurrency guard, post-unmount async settlement, native rejection & fullscreenerror, desktop native
+    const nativeTestContainer = doc.createElement('div');
+    doc.body.appendChild(nativeTestContainer);
+    const nativeRoot = createRoot(nativeTestContainer as any);
+    doc.fullscreenEnabled = true;
+    doc.fullscreenElement = null;
+
+    let latestToggle: (() => Promise<void>) | null = null;
+    await React.act(async () => {
+      nativeRoot.render(
+        React.createElement(FullscreenHarness, {
+          stream: fsStream.stream,
+          renderStage: true,
+          onToggleReady: (t) => { latestToggle = t; }
+        })
+      );
+    });
+    const nativeStageEl = findElements(nativeTestContainer, (el) => el.className.includes('bg-black') && el.className.includes('group'))[0];
+    const nativeHarness = findElements(nativeTestContainer, (el) => el.hasAttribute('data-harness-fs'))[0];
+
+    // Two synchronous clicks while native promise is pending must initiate ONLY one native request
+    let resolveDeferredReq!: () => void;
+    let rejectDeferredReq!: (err: Error) => void;
+    let deferredReqCalls = 0;
+    (nativeStageEl as any).requestFullscreen = () => {
+      deferredReqCalls++;
+      return new Promise<void>((res, rej) => {
+        resolveDeferredReq = res;
+        rejectDeferredReq = rej;
+      });
+    };
+    win.scrollY = 410;
+    await React.act(async () => {
+      const btn = findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0];
+      btn.click();
+      btn.click();
+      void latestToggle?.();
+    });
+    check('Two+ synchronous clicks while native requestFullscreen promise is pending initiate only one native request', deferredReqCalls === 1);
+
+    await React.act(async () => {
+      rejectDeferredReq(new Error('Permission denied'));
+    });
+    check(
+      'Rejected native request activates fallback preserving pre-click scroll (410)',
+      nativeHarness.getAttribute('data-harness-fs') === 'true' &&
+      nativeHarness.getAttribute('data-harness-fallback') === 'true'
+    );
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    check('Exiting post-rejection fallback restores scrollY (410)', win.scrollY === 410);
+
+    // No-op resolve: promise resolves, but doc.fullscreenElement remains null
+    (nativeStageEl as any).requestFullscreen = async () => {};
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    check(
+      'Resolved requestFullscreen() without fullscreenElement activates CSS fallback instead of false native state',
+      nativeHarness.getAttribute('data-harness-fs') === 'true' &&
+      nativeHarness.getAttribute('data-harness-fallback') === 'true'
+    );
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+
+    // Desktop compliant requestFullscreen sets native (isFallback=false) and exits via exitFullscreen
+    (nativeStageEl as any).requestFullscreen = async () => {
+      doc.fullscreenElement = nativeStageEl;
+      doc.dispatchEvent({ type: 'fullscreenchange', bubbles: false, cancelable: false });
+    };
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    check(
+      'Desktop compliant requestFullscreen() sets native fullscreen with isFallback=false',
+      nativeHarness.getAttribute('data-harness-fs') === 'true' &&
+      nativeHarness.getAttribute('data-harness-fallback') === 'false' &&
+      doc.fullscreenElement === nativeStageEl
+    );
+
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    check(
+      'Exiting native fullscreen clears fullscreen state via document.exitFullscreen()',
+      nativeHarness.getAttribute('data-harness-fs') === 'false' &&
+      nativeHarness.getAttribute('data-harness-fallback') === 'false' &&
+      doc.fullscreenElement === null &&
+      doc.exitFullscreenCalls === 1
+    );
+
+    // fullscreenerror during pending request enters CSS fallback cleanly
+    (nativeStageEl as any).requestFullscreen = () => new Promise<void>(() => {
+      // Trigger fullscreenerror before promise settles
+      setTimeout(() => {
+        doc.dispatchEvent({ type: 'fullscreenerror', bubbles: false, cancelable: false });
+      }, 0);
+    });
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+      await waitNextFrame();
+    });
+    check(
+      'fullscreenerror during pending native fullscreen request activates CSS fallback safely',
+      nativeHarness.getAttribute('data-harness-fs') === 'true' &&
+      nativeHarness.getAttribute('data-harness-fallback') === 'true'
+    );
+    await React.act(async () => {
+      findElements(nativeTestContainer, (el) => el.getAttribute('aria-label') === 'Exit fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+
+    // Native request settlement AFTER unmount must cause zero leftover styles, zero scroll jumps, zero state errors
+    const unmountTestContainer = doc.createElement('div');
+    doc.body.appendChild(unmountTestContainer);
+    const unmountRoot = createRoot(unmountTestContainer as any);
+    let rejectUnmountedReq!: (e: Error) => void;
+    doc.body.style.overflow = 'auto';
+    doc.body.style.position = '';
+    doc.documentElement.style.overscrollBehavior = 'contain';
+    win.scrollY = 275;
+
+    await React.act(async () => {
+      unmountRoot.render(React.createElement(FullscreenHarness, { stream: fsStream.stream, renderStage: true }));
+    });
+    const unmountedStageEl = findElements(unmountTestContainer, (el) => el.className.includes('bg-black') && el.className.includes('group'))[0];
+    (unmountedStageEl as any).requestFullscreen = () =>
+      new Promise<void>((_res, rej) => {
+        rejectUnmountedReq = rej;
+      });
+    await React.act(async () => {
+      findElements(unmountTestContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+    });
+    const scrollCallsAtUnmount = win.scrollToCalls.length;
+    await React.act(async () => {
+      unmountRoot.unmount();
+    });
+    await React.act(async () => {
+      rejectUnmountedReq(new Error('Unmounted late rejection'));
+      await waitNextFrame();
+    });
+    check(
+      'Native request settlement after unmount causes no leftover scroll lock styles and no unexpected scroll calls',
+      doc.body.style.overflow === 'auto' &&
+      doc.body.style.position === '' &&
+      doc.body.style.top === undefined &&
+      doc.documentElement.style.overscrollBehavior === 'contain' &&
+      win.scrollY === 275 &&
+      win.scrollToCalls.length === scrollCallsAtUnmount
+    );
+
+    // 7i. Post-await unmount cleanup: standard & legacy WebKit exit parity, receiver binding, non-Promise/rejection safety, and non-matching element guard
+    const runPostUnmountResolveCase = async (opts: {
+      usePrefixedRequest: boolean;
+      hasStdExit: boolean;
+      hasPrefixedExit: boolean;
+      exitMode?: 'resolve' | 'undefined' | 'reject';
+      activeElementOnResolve: 'stage' | 'none' | 'other';
+    }) => {
+      const caseContainer = doc.createElement('div');
+      doc.body.appendChild(caseContainer);
+      const caseRoot = createRoot(caseContainer as any);
+      const otherEl = doc.createElement('div');
+
+      const origConsoleError = console.error;
+      const consoleErrors: unknown[][] = [];
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+
+      console.error = (...args: unknown[]) => {
+        consoleErrors.push(args);
+      };
+      process.on('unhandledRejection', onUnhandledRejection);
+
+      let resolvePending!: () => void;
+      let renderCount = 0;
+      let stdExitCalls = 0;
+      let stdReceiverOk = true;
+      let webkitExitCalls = 0;
+      let webkitReceiverOk = true;
+
+      try {
+        doc.body.style.overflow = 'auto';
+        doc.body.style.position = '';
+        delete doc.body.style.top;
+        doc.documentElement.style.overscrollBehavior = 'contain';
+        win.scrollX = 0;
+        win.scrollY = 275;
+        doc.fullscreenElement = null;
+        doc.webkitFullscreenElement = null;
+        doc.fullscreenEnabled = opts.usePrefixedRequest ? undefined : true;
+        doc.webkitFullscreenEnabled = opts.usePrefixedRequest ? true : undefined;
+
+        const handleExit = (isStd: boolean, receiver: unknown) => {
+          if (isStd) {
+            stdExitCalls++;
+            stdReceiverOk = stdReceiverOk && receiver === doc;
+          } else {
+            webkitExitCalls++;
+            webkitReceiverOk = webkitReceiverOk && receiver === doc;
+          }
+          if (opts.exitMode === 'reject') {
+            return Promise.reject(new Error('Exit denied after unmount'));
+          }
+          doc.fullscreenElement = null;
+          doc.webkitFullscreenElement = null;
+          if (opts.exitMode === 'undefined') {
+            return undefined;
+          }
+          return Promise.resolve();
+        };
+
+        if (opts.hasStdExit) {
+          (doc as any).exitFullscreen = function (this: unknown) {
+            return handleExit(true, this);
+          };
+        } else {
+          (doc as any).exitFullscreen = undefined;
+        }
+
+        if (opts.hasPrefixedExit) {
+          (doc as any).webkitExitFullscreen = function (this: unknown) {
+            return handleExit(false, this);
+          };
+        } else {
+          (doc as any).webkitExitFullscreen = undefined;
+        }
+
+        await React.act(async () => {
+          caseRoot.render(
+            React.createElement(FullscreenHarness, {
+              stream: fsStream.stream,
+              renderStage: true,
+              onRender: () => { renderCount++; }
+            })
+          );
+        });
+
+        const caseStageEl = findElements(caseContainer, (el) => el.className.includes('bg-black') && el.className.includes('group'))[0];
+        if (opts.usePrefixedRequest) {
+          delete (caseStageEl as any).requestFullscreen;
+          (caseStageEl as any).webkitRequestFullscreen = () =>
+            new Promise<void>((res) => {
+              resolvePending = res;
+            });
+        } else {
+          delete (caseStageEl as any).webkitRequestFullscreen;
+          (caseStageEl as any).requestFullscreen = () =>
+            new Promise<void>((res) => {
+              resolvePending = res;
+            });
+        }
+
+        await React.act(async () => {
+          findElements(caseContainer, (el) => el.getAttribute('aria-label') === 'Fullscreen' && !el.className.split(/\s+/).includes('hidden'))[0].click();
+        });
+
+        const renderCountAtUnmount = renderCount;
+        const scrollCallsBeforeCaseUnmount = win.scrollToCalls.length;
+
+        await React.act(async () => {
+          caseRoot.unmount();
+        });
+
+        if (opts.activeElementOnResolve === 'stage') {
+          if (opts.usePrefixedRequest) {
+            doc.webkitFullscreenElement = caseStageEl;
+          } else {
+            doc.fullscreenElement = caseStageEl;
+          }
+        } else if (opts.activeElementOnResolve === 'other') {
+          if (opts.usePrefixedRequest) {
+            doc.webkitFullscreenElement = otherEl;
+          } else {
+            doc.fullscreenElement = otherEl;
+          }
+        }
+
+        await React.act(async () => {
+          resolvePending();
+          await waitNextFrame();
+        });
+
+        return {
+          caseStageEl,
+          otherEl,
+          stdExitCalls,
+          stdReceiverOk,
+          webkitExitCalls,
+          webkitReceiverOk,
+          fullscreenElementAfter: doc.fullscreenElement,
+          webkitFullscreenElementAfter: doc.webkitFullscreenElement,
+          postUnmountRenders: renderCount - renderCountAtUnmount,
+          postUnmountScrollCalls: win.scrollToCalls.length - scrollCallsBeforeCaseUnmount,
+          scrollY: win.scrollY,
+          stylesPreserved:
+            doc.body.style.overflow === 'auto' &&
+            doc.body.style.position === '' &&
+            doc.body.style.top === undefined &&
+            doc.documentElement.style.overscrollBehavior === 'contain',
+          unhandledRejectionsCount: unhandledRejections.length,
+          consoleErrorsCount: consoleErrors.length
+        };
+      } finally {
+        console.error = origConsoleError;
+        process.off('unhandledRejection', onUnhandledRejection);
+        delete (doc as any).exitFullscreen;
+        delete (doc as any).webkitExitFullscreen;
+        doc.fullscreenElement = null;
+        doc.webkitFullscreenElement = null;
+        doc.fullscreenEnabled = true;
+        doc.webkitFullscreenEnabled = undefined;
+        caseContainer.parentNode?.removeChild(caseContainer);
+      }
+    };
+
+    const stdResolveCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: false,
+      hasStdExit: true,
+      hasPrefixedExit: false,
+      exitMode: 'resolve',
+      activeElementOnResolve: 'stage'
+    });
+    check(
+      'Pending standard requestFullscreen() resolving after unmount exits fullscreen with document receiver and no post-unmount state or scroll updates',
+      stdResolveCase.stdExitCalls === 1 &&
+      stdResolveCase.stdReceiverOk &&
+      stdResolveCase.webkitExitCalls === 0 &&
+      stdResolveCase.fullscreenElementAfter === null &&
+      stdResolveCase.postUnmountRenders === 0 &&
+      stdResolveCase.postUnmountScrollCalls === 0 &&
+      stdResolveCase.scrollY === 275 &&
+      stdResolveCase.stylesPreserved &&
+      stdResolveCase.unhandledRejectionsCount === 0 &&
+      stdResolveCase.consoleErrorsCount === 0
+    );
+
+    const webkitResolveCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: true,
+      hasStdExit: false,
+      hasPrefixedExit: true,
+      exitMode: 'resolve',
+      activeElementOnResolve: 'stage'
+    });
+    check(
+      'Pending webkitRequestFullscreen() resolving after unmount invokes webkitExitFullscreen() with document receiver when standard exitFullscreen is absent',
+      webkitResolveCase.stdExitCalls === 0 &&
+      webkitResolveCase.webkitExitCalls === 1 &&
+      webkitResolveCase.webkitReceiverOk &&
+      webkitResolveCase.webkitFullscreenElementAfter === null &&
+      webkitResolveCase.postUnmountRenders === 0 &&
+      webkitResolveCase.postUnmountScrollCalls === 0 &&
+      webkitResolveCase.scrollY === 275 &&
+      webkitResolveCase.stylesPreserved &&
+      webkitResolveCase.unhandledRejectionsCount === 0 &&
+      webkitResolveCase.consoleErrorsCount === 0
+    );
+
+    const webkitUndefinedCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: true,
+      hasStdExit: false,
+      hasPrefixedExit: true,
+      exitMode: 'undefined',
+      activeElementOnResolve: 'stage'
+    });
+    check(
+      'Prefixed webkitExitFullscreen() returning undefined during post-unmount cleanup causes no error or scroll/state mutation',
+      webkitUndefinedCase.stdExitCalls === 0 &&
+      webkitUndefinedCase.webkitExitCalls === 1 &&
+      webkitUndefinedCase.webkitReceiverOk &&
+      webkitUndefinedCase.webkitFullscreenElementAfter === null &&
+      webkitUndefinedCase.postUnmountRenders === 0 &&
+      webkitUndefinedCase.postUnmountScrollCalls === 0 &&
+      webkitUndefinedCase.scrollY === 275 &&
+      webkitUndefinedCase.stylesPreserved &&
+      webkitUndefinedCase.unhandledRejectionsCount === 0 &&
+      webkitUndefinedCase.consoleErrorsCount === 0
+    );
+
+    const stdExitRejectCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: false,
+      hasStdExit: true,
+      hasPrefixedExit: false,
+      exitMode: 'reject',
+      activeElementOnResolve: 'stage'
+    });
+    const webkitExitRejectCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: true,
+      hasStdExit: false,
+      hasPrefixedExit: true,
+      exitMode: 'reject',
+      activeElementOnResolve: 'stage'
+    });
+    check(
+      'Rejected Promise from standard or prefixed exit method during post-unmount cleanup is handled without unhandled rejection',
+      stdExitRejectCase.stdExitCalls === 1 &&
+      stdExitRejectCase.stdReceiverOk &&
+      stdExitRejectCase.unhandledRejectionsCount === 0 &&
+      stdExitRejectCase.postUnmountRenders === 0 &&
+      stdExitRejectCase.postUnmountScrollCalls === 0 &&
+      stdExitRejectCase.stylesPreserved &&
+      stdExitRejectCase.consoleErrorsCount === 0 &&
+      webkitExitRejectCase.webkitExitCalls === 1 &&
+      webkitExitRejectCase.webkitReceiverOk &&
+      webkitExitRejectCase.unhandledRejectionsCount === 0 &&
+      webkitExitRejectCase.postUnmountRenders === 0 &&
+      webkitExitRejectCase.postUnmountScrollCalls === 0 &&
+      webkitExitRejectCase.stylesPreserved &&
+      webkitExitRejectCase.consoleErrorsCount === 0
+    );
+
+    const nonActiveNullStdCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: false,
+      hasStdExit: true,
+      hasPrefixedExit: true,
+      exitMode: 'resolve',
+      activeElementOnResolve: 'none'
+    });
+    const nonActiveOtherWebkitCase = await runPostUnmountResolveCase({
+      usePrefixedRequest: true,
+      hasStdExit: false,
+      hasPrefixedExit: true,
+      exitMode: 'resolve',
+      activeElementOnResolve: 'other'
+    });
+    check(
+      'Neither standard nor prefixed exit is called after unmount when Stage element is not the active fullscreen element',
+      nonActiveNullStdCase.stdExitCalls === 0 &&
+      nonActiveNullStdCase.webkitExitCalls === 0 &&
+      nonActiveNullStdCase.postUnmountRenders === 0 &&
+      nonActiveNullStdCase.postUnmountScrollCalls === 0 &&
+      nonActiveNullStdCase.stylesPreserved &&
+      nonActiveOtherWebkitCase.stdExitCalls === 0 &&
+      nonActiveOtherWebkitCase.webkitExitCalls === 0 &&
+      nonActiveOtherWebkitCase.webkitFullscreenElementAfter === nonActiveOtherWebkitCase.otherEl &&
+      nonActiveOtherWebkitCase.postUnmountRenders === 0 &&
+      nonActiveOtherWebkitCase.postUnmountScrollCalls === 0 &&
+      nonActiveOtherWebkitCase.stylesPreserved &&
+      nonActiveNullStdCase.consoleErrorsCount === 0 &&
+      nonActiveOtherWebkitCase.consoleErrorsCount === 0
+    );
+
+    await React.act(async () => {
+      nativeRoot.unmount();
     });
   } finally {
     Object.assign(globalThis, prev);

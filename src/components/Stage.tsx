@@ -89,7 +89,7 @@ function StreamVideo({
 
   return (
     <div className="relative h-full w-full">
-      <video ref={ref} autoPlay playsInline muted={muted} data-screen-preview-video="true" className={className} />
+      <video ref={ref} autoPlay playsInline muted={muted} data-screen-preview-video="true" className={`${className ?? ''} transform-gpu`} />
       {autoplayBlocked && (
         <div className="absolute inset-0 z-30 grid place-items-center bg-black/70 backdrop-blur-sm p-4 text-center">
           <button
@@ -281,24 +281,24 @@ export function Stage(p: Props) {
   return (
     <div
       ref={p.stageRef}
-      className={`group isolate overflow-hidden bg-black ${
+      className={`group bg-black ${
         p.isFs
-          ? 'fixed inset-0 z-50 h-[100dvh] w-screen max-w-[100vw] rounded-none'
-          : `relative rounded-3xl shadow-[0_30px_80px_-30px_rgba(255,184,107,.35)] ring-1 ring-white/10 ${p.theater ? 'aspect-video max-h-[78vh] w-full' : 'aspect-video w-full'}`
+          ? 'fixed inset-0 z-50 rounded-none'
+          : `relative rounded-3xl isolate overflow-hidden shadow-[0_30px_80px_-30px_rgba(255,184,107,.35)] ring-1 ring-white/10 ${p.theater ? 'aspect-video max-h-[78vh] w-full' : 'aspect-video w-full'}`
       }`}
     >
       {/* Background Direct Video Player (Secondary) */}
       <video
         ref={ref}
         playsInline
-        className={`h-full w-full bg-black object-contain ${showScreen ? 'invisible' : ''}`}
+        className={`h-full w-full bg-black object-contain transform-gpu ${showScreen ? 'invisible' : ''}`}
         onClick={() => (st.paused ? sync?.play() : sync?.pause())}
       />
 
       {/* 1. Active Screen Share (Primary Watch Experience) */}
       {showScreen && (
         showHostLiveVideo ? (
-          <div className="absolute inset-0 bg-black">
+          <div className="absolute inset-0 overflow-hidden bg-black">
             <StreamVideo
               stream={p.screenStream}
               volume={p.screenOwner === 'me' ? 0 : screenVolume}
@@ -315,7 +315,7 @@ export function Stage(p: Props) {
           <div
             data-host-preview-paused="true"
             data-host-preview-layout="stacked"
-            className="absolute inset-0 flex flex-col bg-gradient-to-b from-ink-950 via-ink-900 to-black"
+            className="absolute inset-0 overflow-hidden flex flex-col bg-gradient-to-b from-ink-950 via-ink-900 to-black"
           >
             {/* Host status, Stop Sharing, and audio warning stack in-flow above the paused card so they cannot overlap at any Stage width */}
             <div className="pointer-events-none z-20 shrink-0 px-3 pt-3">

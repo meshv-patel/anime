@@ -65,7 +65,7 @@ export function ControlBar(p: Props) {
               {effectiveMode === 'video' ? <MonitorUp size={18} /> : <Film size={18} />}
             </button>
           )}
-          {p.fsSupported && <button className="icon-btn" onClick={p.onFs} aria-label={p.isFs ? 'Exit fullscreen' : 'Fullscreen'}>{p.isFs ? <Minimize size={18} /> : <Maximize size={18} />}</button>}
+          {p.fsSupported && <button className="icon-btn hidden sm:grid" onClick={p.onFs} aria-label={p.isFs ? 'Exit fullscreen' : 'Fullscreen'}>{p.isFs ? <Minimize size={18} /> : <Maximize size={18} />}</button>}
         </div>
       </div>
     </div>

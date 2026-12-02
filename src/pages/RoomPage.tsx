@@ -252,7 +252,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const sideVisible = panelOpen || theater;
 
   return (
-    <div className={`relative mx-auto ${isFs ? 'p-0 m-0 max-w-none' : 'max-w-[1500px] px-3 pb-10 pt-3 sm:px-5'}`}>
+    <div className={`mx-auto ${isFs ? 'p-0 m-0 max-w-none' : 'relative max-w-[1500px] px-3 pb-10 pt-3 sm:px-5'}`}>
       <SeasonalAtmosphere paused={isScreenSharing} />
       {/* Persistent voice-chat audio receivers mounted outside fullscreen-hidden layout */}
       <RemoteAudioReceivers
@@ -307,7 +307,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
         </div>
       )}
 
-      <div className={`relative z-10 grid gap-4 ${sideVisible && !theater && !isFs ? 'lg:grid-cols-[minmax(0,1fr)_380px]' : ''}`}>
+      <div className={`${isFs ? '' : 'relative z-10 '}grid gap-4 ${sideVisible && !theater && !isFs ? 'lg:grid-cols-[minmax(0,1fr)_380px]' : ''}`}>
         <main className="min-w-0 space-y-4">
           <Stage
             stageRef={stageRef}
