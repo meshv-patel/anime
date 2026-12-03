@@ -1100,6 +1100,2765 @@ async function run() {
     assert.ok(sourceForm.includes('<form') && sourceForm.includes('type="submit"'));
   });
 
+  console.log('\n7. ISS-07A + ISS-07A.1 Host Authority, Recovery & Reconnection Reconciliation');
+
+  const {
+    classifyAuthorityError,
+    createRoomAuthorityController,
+    resolveEpochSequenceBaseline,
+    wireRoomSessionRuntime
+  } = await import('../src/hooks/useRoomSession');
+  const { LocalTransport } = await import('../src/realtime/localTransport');
+  const { createRoom: createDemoRoom, getRoom: getDemoRoom, registerHostPubKey: registerDemoPubKey, heartbeat: demoHeartbeat, setHostOnly: setDemoHostOnly, updatePlayback: updateDemoPlayback } = await import('../src/realtime/roomApi');
+  const { generateHostKeyHandle: realGenerateHostKeyHandle, resetReplayCacheForTests: resetSecReplayCache, signPlaybackPayload: realSignPlaybackPayload, verifyPlaybackSignature: realVerifyPlaybackSignature } = await import('../src/lib/security');
+  type AuthorityDeps = Parameters<typeof createRoomAuthorityController>[0];
+  type HarnessPeer = ReturnType<AuthorityDeps['getPeers']>[number];
+  type HarnessStatus = ReturnType<AuthorityDeps['getStatus']>;
+  type HarnessRoom = AuthorityDeps['initialRoom'];
+
+  const deferred = <T>() => {
+    let resolve!: (val: T) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const flushMicrotasks = () => new Promise((r) => setTimeout(r, 0));
+
+  const waitForCondition = async (cond: () => boolean, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) {
+        throw new Error('Timed out waiting for async condition');
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  const mkPeer = (userId: string, clientId: string, joinedAt = 1000): HarnessPeer => ({
+    clientId,
+    userId,
+    nickname: userId,
+    avatar: '🌸|#f4a6c0',
+    joinedAt
+  });
+
+  const mkKey = (publicKeyStr: string) => ({
+    privateKey: {} as CryptoKey,
+    publicKey: {} as CryptoKey,
+    publicKeyStr
+  });
+
+  const mkPlayback = (seq: number, epoch?: number) => ({
+    kind: 'pause' as const,
+    pos: 12,
+    t: 1000,
+    seq,
+    ...(epoch !== undefined ? { epoch } : {})
+  });
+
+  const createHarness = (opts: {
+    userId?: string;
+    clientId?: string;
+    initialRoom?: HarnessRoom;
+    initialAuthorityVerified?: boolean;
+    initialBaseline?: { epoch: number; seq: number };
+    initialStatus?: HarnessStatus;
+    initialPeers?: HarnessPeer[];
+    initialStoredPubkey?: string | null;
+    now?: () => number;
+    initialRequestDelayMs?: number;
+    retryDelayMs?: number;
+    maxRetryDelayMs?: number;
+    maxRecoveryAttempts?: number;
+    random?: () => number;
+    onGetRoom?: (callIdx: number) => Promise<HarnessRoom>;
+    onClaimHost?: (callIdx: number) => Promise<HarnessRoom>;
+    onHeartbeat?: (callIdx: number) => Promise<void>;
+    onGetHostKeyHandle?: (roomId: string) => Promise<ReturnType<typeof mkKey> | null>;
+    onGenerateHostKeyHandle?: (roomId: string) => Promise<ReturnType<typeof mkKey>>;
+    onRegisterHostPubKey?: (roomId: string, pubkey: string, epoch: number) => Promise<HarnessRoom>;
+    onInitBaseline?: (roomId: string, epoch: number, seq: number) => Promise<void>;
+  } = {}) => {
+    const userId = opts.userId ?? 'user-b';
+    const clientId = opts.clientId ?? 'cid-b';
+    let status: HarnessStatus = opts.initialStatus ?? 'connected';
+    let peers: HarnessPeer[] = opts.initialPeers ?? [mkPeer(userId, clientId, 1000)];
+    let storedKey = opts.initialStoredPubkey ? mkKey(opts.initialStoredPubkey) : null;
+    let keyCounter = 0;
+
+    const initialRoom: HarnessRoom = opts.initialRoom ?? {
+      ...mkRoom('user-a', 1),
+      hostSeq: 0,
+      hostPubkey: 'pk-user-a-1',
+      hostOnly: false
+    };
+
+    const events: string[] = [];
+    const baselineInits: Array<{ epoch: number; seq: number }> = [];
+    const registerKeyCalls: Array<{ epoch: number; pubkey: string }> = [];
+    const roomUpdates: HarnessRoom[] = [];
+    const hostOnlyUpdates: boolean[] = [];
+    const authorityChanges: boolean[] = [];
+    const expiredErrors: string[] = [];
+
+    let getRoomCalls = 0;
+    let claimHostCalls = 0;
+    let heartbeatCalls = 0;
+    let getHostKeyCalls = 0;
+    let generateKeyCalls = 0;
+    let notifyCount = 0;
+    let requestStateCount = 0;
+
+    const controller = createRoomAuthorityController({
+      roomId: initialRoom.id,
+      userId,
+      initialRoom,
+      initialAuthorityVerified: opts.initialAuthorityVerified,
+      initialBaseline: opts.initialBaseline,
+      getClientId: () => clientId,
+      getStatus: () => status,
+      getPeers: () => peers,
+      now: opts.now,
+      initialRequestDelayMs: opts.initialRequestDelayMs ?? 15,
+      retryDelayMs: opts.retryDelayMs ?? 10,
+      maxRetryDelayMs: opts.maxRetryDelayMs ?? 40,
+      maxRecoveryAttempts: opts.maxRecoveryAttempts ?? 3,
+      random: opts.random,
+      getRoomApi: {
+        getRoom: async () => {
+          getRoomCalls += 1;
+          events.push(`getRoom:${getRoomCalls}`);
+          if (opts.onGetRoom) return opts.onGetRoom(getRoomCalls);
+          return controller.getRoom();
+        },
+        claimHost: async () => {
+          claimHostCalls += 1;
+          events.push(`claimHost:${claimHostCalls}`);
+          if (opts.onClaimHost) return opts.onClaimHost(claimHostCalls);
+          return { ...controller.getRoom(), hostId: userId, hostEpoch: (controller.getRoom().hostEpoch ?? 1) + 1, hostSeq: 0, hostPubkey: null };
+        },
+        heartbeat: async () => {
+          heartbeatCalls += 1;
+          events.push(`heartbeat:${heartbeatCalls}`);
+          if (opts.onHeartbeat) return opts.onHeartbeat(heartbeatCalls);
+        },
+        getHostKeyHandle: async (roomId) => {
+          getHostKeyCalls += 1;
+          events.push(`getHostKeyHandle:${getHostKeyCalls}`);
+          if (opts.onGetHostKeyHandle) return opts.onGetHostKeyHandle(roomId);
+          return storedKey;
+        },
+        generateHostKeyHandle: async (roomId) => {
+          generateKeyCalls += 1;
+          events.push(`generateHostKeyHandle:${generateKeyCalls}`);
+          if (opts.onGenerateHostKeyHandle) return opts.onGenerateHostKeyHandle(roomId);
+          storedKey = mkKey(`pk-${userId}-gen-${++keyCounter}`);
+          return storedKey;
+        },
+        registerHostPubKey: async (roomId, pubkey, epoch) => {
+          registerKeyCalls.push({ epoch, pubkey });
+          events.push(`registerHostPubKey:${epoch}`);
+          if (opts.onRegisterHostPubKey) return opts.onRegisterHostPubKey(roomId, pubkey, epoch);
+          return { ...controller.getRoom(), hostId: userId, hostEpoch: epoch, hostPubkey: pubkey };
+        }
+      },
+      initSequenceBaseline: async (roomId, epoch, seq) => {
+        baselineInits.push({ epoch, seq });
+        events.push(`initBaseline:${epoch}:${seq}`);
+        if (opts.onInitBaseline) return opts.onInitBaseline(roomId, epoch, seq);
+      },
+      onRoomUpdated: (r) => {
+        roomUpdates.push(r);
+        events.push(`onRoomUpdated:${r.hostId}:${r.hostEpoch}`);
+      },
+      onHostOnlyUpdated: (v) => {
+        hostOnlyUpdates.push(v);
+        events.push(`onHostOnlyUpdated:${v}`);
+      },
+      onAuthorityChange: (verified) => {
+        authorityChanges.push(verified);
+        events.push(`onAuthorityChange:${verified}`);
+      },
+      onRequestState: () => {
+        requestStateCount += 1;
+        events.push(`requestState:${requestStateCount}`);
+      },
+      onNotifyHostChanged: () => {
+        notifyCount += 1;
+        events.push(`notifyHostChanged:${notifyCount}`);
+      },
+      onRoomExpired: (msg) => {
+        expiredErrors.push(msg);
+        events.push(`onRoomExpired:${msg}`);
+      }
+    });
+
+    return {
+      controller,
+      events,
+      baselineInits,
+      registerKeyCalls,
+      roomUpdates,
+      hostOnlyUpdates,
+      authorityChanges,
+      expiredErrors,
+      setStatus: (s: HarnessStatus) => { status = s; },
+      setPeers: (p: HarnessPeer[]) => { peers = p; },
+      setStoredKey: (pk: string | null) => { storedKey = pk ? mkKey(pk) : null; },
+      stats: () => ({
+        getRoomCalls,
+        claimHostCalls,
+        heartbeatCalls,
+        getHostKeyCalls,
+        generateKeyCalls,
+        notifyCount,
+        requestStateCount
+      })
+    };
+  };
+
+  check('resolveEpochSequenceBaseline isolates epoch baselines and ignores stale prior-epoch playbackState.seq', () => {
+    const stalePlaybackRoom: HarnessRoom = {
+      ...mkRoom('user-b', 2),
+      hostSeq: 0,
+      playbackState: mkPlayback(42, 1)
+    };
+    assert.equal(resolveEpochSequenceBaseline(stalePlaybackRoom), 0);
+
+    const matchingFallbackRoom: HarnessRoom = {
+      ...mkRoom('user-b', 2),
+      hostSeq: undefined,
+      playbackState: mkPlayback(17, 2)
+    };
+    assert.equal(resolveEpochSequenceBaseline(matchingFallbackRoom), 17);
+
+    const mismatchedFallbackRoom: HarnessRoom = {
+      ...mkRoom('user-b', 2),
+      hostSeq: undefined,
+      playbackState: mkPlayback(42, 1)
+    };
+    assert.equal(resolveEpochSequenceBaseline(mismatchedFallbackRoom), 0);
+
+    const negativeRoom: HarnessRoom = {
+      ...mkRoom('user-b', 2),
+      hostSeq: -5
+    };
+    assert.equal(resolveEpochSequenceBaseline(negativeRoom), 0);
+  });
+
+  await checkAsync('Automatic claimHost() initializes new epoch baseline, verifies registerHostPubKey, updates local room, then broadcasts host', async () => {
+    let nowMs = 10_000;
+    const h = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      now: () => nowMs,
+      initialRoom: {
+        ...mkRoom('user-a', 1),
+        hostSeq: 19,
+        hostPubkey: 'pk-user-a-1',
+        playbackState: mkPlayback(19, 1)
+      },
+      initialPeers: [mkPeer('user-b', 'cid-b', 1000), mkPeer('user-c', 'cid-c', 2000)],
+      onClaimHost: async () => ({
+        ...mkRoom('user-b', 2),
+        hostSeq: 0,
+        hostPubkey: null,
+        playbackState: mkPlayback(19, 1)
+      }),
+      onRegisterHostPubKey: async (_roomId, pubkey, epoch) => ({
+        ...mkRoom('user-b', 2),
+        hostSeq: 0,
+        hostPubkey: pubkey,
+        hostEpoch: epoch,
+        playbackState: mkPlayback(19, 1)
+      })
+    });
+
+    h.controller.handlePresenceChange([mkPeer('user-b', 'cid-b', 1000), mkPeer('user-c', 'cid-c', 2000)]);
+    assert.equal(h.controller.getHostMissingCount(), 0);
+    nowMs += 10_000;
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 1);
+    assert.equal(h.stats().claimHostCalls, 0);
+
+    nowMs += 10_000;
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 0);
+    assert.equal(h.stats().claimHostCalls, 1);
+
+    assert.equal(h.stats().claimHostCalls, 1);
+    assert.deepEqual(h.baselineInits, [{ epoch: 2, seq: 0 }]);
+    assert.equal(h.registerKeyCalls.length, 1);
+    assert.equal(h.registerKeyCalls[0].epoch, 2);
+    assert.equal(h.controller.isHost(), true);
+    assert.equal(h.controller.canControl(), true);
+    assert.equal(h.controller.isAuthorityVerified(), true);
+    assert.equal(h.controller.getRoom().hostId, 'user-b');
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.controller.getRoom().hostPubkey, h.registerKeyCalls[0].pubkey);
+    assert.equal(h.stats().notifyCount, 1);
+
+    const regIdx = h.events.indexOf('registerHostPubKey:2');
+    const baseIdx = h.events.indexOf('initBaseline:2:0');
+    const roomIdx = h.events.lastIndexOf('onRoomUpdated:user-b:2');
+    const authIdx = h.events.indexOf('onAuthorityChange:true');
+    const notifyIdx = h.events.indexOf('notifyHostChanged:1');
+    assert.ok(regIdx !== -1 && baseIdx !== -1 && roomIdx !== -1 && authIdx !== -1 && notifyIdx !== -1);
+    assert.ok(regIdx < roomIdx && regIdx < authIdx && baseIdx < notifyIdx && roomIdx < notifyIdx && authIdx < notifyIdx);
+  });
+
+  await checkAsync('registerHostPubKey failure and competing claim winner never announce host, deduplicate concurrent claims, and keep unverified host false', async () => {
+    const claimGate = deferred<HarnessRoom>();
+    const h = createHarness({
+      userId: 'user-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 4, hostPubkey: 'pk-a-1' },
+      onClaimHost: () => claimGate.promise,
+      onRegisterHostPubKey: async () => {
+        throw new Error('register failed');
+      }
+    });
+
+    const p1 = h.controller.attemptHostClaim();
+    const p2 = h.controller.attemptHostClaim();
+    claimGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(h.stats().claimHostCalls, 1);
+    assert.equal(r1, null);
+    assert.equal(r2, null);
+    assert.equal(h.stats().notifyCount, 0);
+    assert.equal(h.controller.getRoom().hostId, 'user-b');
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.controller.isHost(), false);
+    assert.equal(h.controller.canControl(), false);
+    assert.equal(h.controller.isAuthorityVerified(), false);
+    assert.equal(h.controller.isRecoveryPending(), true);
+    h.controller.dispose();
+
+    // Competing winner returned by server claim_host must demote cleanly without registering own key or notifying.
+    const hWinner = createHarness({
+      userId: 'user-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 4, hostPubkey: 'pk-a-1' },
+      onClaimHost: async () => ({
+        ...mkRoom('user-c', 2),
+        hostSeq: 0,
+        hostPubkey: 'pk-user-c-2'
+      })
+    });
+    await hWinner.controller.attemptHostClaim();
+    assert.equal(hWinner.registerKeyCalls.length, 0);
+    assert.equal(hWinner.stats().notifyCount, 0);
+    assert.equal(hWinner.controller.isHost(), false);
+    assert.equal(hWinner.controller.getRoom().hostId, 'user-c');
+    assert.equal(hWinner.controller.getRoom().hostEpoch, 2);
+  });
+
+  await checkAsync('Returning former host refreshes on connected, demotes immediately, updates epoch/pubkey/baseline, heartbeats, then requests state', async () => {
+    const h = createHarness({
+      userId: 'user-a',
+      clientId: 'cid-a',
+      initialStoredPubkey: 'pk-user-a-1',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 5, hostPubkey: 'pk-user-a-1', hostOnly: true },
+      onGetRoom: async () => ({
+        ...mkRoom('user-b', 2),
+        hostSeq: 3,
+        hostPubkey: 'pk-user-b-2',
+        hostOnly: true
+      })
+    });
+
+    assert.equal(h.controller.isHost(), true);
+    h.setStatus('offline');
+    h.controller.handleStatusChange('offline');
+    h.setStatus('connected');
+    h.controller.handleStatusChange('connected');
+    const ok = await h.controller.reconcileRoom('connected');
+
+    assert.equal(ok, true);
+    assert.equal(h.controller.isHost(), false);
+    assert.equal(h.controller.canControl(), false);
+    assert.equal(h.controller.isAuthorityVerified(), true);
+    assert.equal(h.controller.getRoom().hostId, 'user-b');
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.controller.getRoom().hostPubkey, 'pk-user-b-2');
+    assert.deepEqual(h.baselineInits, [{ epoch: 2, seq: 3 }]);
+    assert.equal(h.registerKeyCalls.length, 0);
+    assert.equal(h.stats().heartbeatCalls, 1);
+    assert.equal(h.stats().requestStateCount, 1);
+
+    const updIdx = h.events.indexOf('onRoomUpdated:user-b:2');
+    const hbIdx = h.events.indexOf('heartbeat:1');
+    const reqIdx = h.events.indexOf('requestState:1');
+    assert.ok(updIdx !== -1 && hbIdx !== -1 && reqIdx !== -1);
+    assert.ok(updIdx < hbIdx && hbIdx < reqIdx);
+  });
+
+  await checkAsync('Returning current host reconciles epoch & repairs missing pubkey without duplicate registration when already valid', async () => {
+    // Case A: Pubkey matches stored key -> skip duplicate registerHostPubKey
+    const hMatch = createHarness({
+      userId: 'user-a',
+      clientId: 'cid-a',
+      initialStoredPubkey: 'pk-user-a-1',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 2, hostPubkey: 'pk-user-a-1' },
+      onGetRoom: async () => ({
+        ...mkRoom('user-a', 2),
+        hostSeq: 0,
+        hostPubkey: 'pk-user-a-1'
+      })
+    });
+    hMatch.setStatus('offline');
+    hMatch.controller.handleStatusChange('offline');
+    hMatch.setStatus('connected');
+    hMatch.controller.handleStatusChange('connected');
+    await hMatch.controller.reconcileRoom('connected');
+
+    assert.equal(hMatch.registerKeyCalls.length, 0);
+    assert.equal(hMatch.stats().notifyCount, 0);
+    assert.deepEqual(hMatch.baselineInits, [{ epoch: 2, seq: 0 }]);
+    assert.equal(hMatch.controller.isHost(), true);
+    assert.equal(hMatch.stats().requestStateCount, 1);
+
+    // Case B: Server lost/mismatched pubkey for current epoch -> re-register and verify before notify + heartbeat + requestState
+    const hRepair = createHarness({
+      userId: 'user-a',
+      clientId: 'cid-a',
+      initialStoredPubkey: 'pk-user-a-local',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 2, hostPubkey: 'pk-user-a-local' },
+      onGetRoom: async () => ({
+        ...mkRoom('user-a', 3),
+        hostSeq: 0,
+        hostPubkey: null
+      }),
+      onRegisterHostPubKey: async (_roomId, pubkey, epoch) => ({
+        ...mkRoom('user-a', epoch),
+        hostSeq: 0,
+        hostPubkey: pubkey
+      })
+    });
+    hRepair.setStatus('offline');
+    hRepair.controller.handleStatusChange('offline');
+    hRepair.setStatus('connected');
+    hRepair.controller.handleStatusChange('connected');
+    await hRepair.controller.reconcileRoom('connected');
+
+    assert.deepEqual(hRepair.registerKeyCalls, [{ epoch: 3, pubkey: 'pk-user-a-local' }]);
+    assert.equal(hRepair.controller.getRoom().hostPubkey, 'pk-user-a-local');
+    assert.equal(hRepair.controller.getRoom().hostEpoch, 3);
+    assert.equal(hRepair.controller.isHost(), true);
+    assert.equal(hRepair.stats().notifyCount, 1);
+    assert.equal(hRepair.stats().heartbeatCalls, 1);
+    assert.equal(hRepair.stats().requestStateCount, 1);
+  });
+
+  await checkAsync('Reconnecting guest refreshes authority, heartbeats, then calls requestState; failed refresh suspends authority without retry loop', async () => {
+    const hOk = createHarness({
+      userId: 'user-c',
+      clientId: 'cid-c',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 1, hostPubkey: 'pk-a-1', hostOnly: true },
+      onGetRoom: async () => ({
+        ...mkRoom('user-b', 2),
+        hostSeq: 6,
+        hostPubkey: 'pk-b-2',
+        hostOnly: true
+      })
+    });
+    hOk.setStatus('reconnecting');
+    hOk.controller.handleStatusChange('reconnecting');
+    hOk.setStatus('connected');
+    hOk.controller.handleStatusChange('connected');
+    await hOk.controller.reconcileRoom('connected');
+
+    assert.equal(hOk.controller.isAuthorityVerified(), true);
+    assert.equal(hOk.controller.isHost(), false);
+    assert.equal(hOk.controller.canControl(), false);
+    assert.equal(hOk.controller.getRoom().hostId, 'user-b');
+    assert.deepEqual(hOk.baselineInits, [{ epoch: 2, seq: 6 }]);
+    assert.ok(hOk.events.indexOf('heartbeat:1') < hOk.events.indexOf('requestState:1'));
+
+    // Failed getRoom() on reconnect must suspend authority without requesting state or looping
+    const hFail = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialRoom: { ...mkRoom('user-b', 1), hostSeq: 2, hostPubkey: 'pk-b-1', hostOnly: true },
+      onGetRoom: async () => {
+        throw new Error('network down');
+      }
+    });
+    assert.equal(hFail.controller.isHost(), true);
+    hFail.setStatus('offline');
+    hFail.controller.handleStatusChange('offline');
+    hFail.setStatus('connected');
+    hFail.controller.handleStatusChange('connected');
+    const failOk = await hFail.controller.reconcileRoom('connected');
+    await flushMicrotasks();
+
+    assert.equal(failOk, false);
+    assert.equal(hFail.controller.isAuthorityVerified(), false);
+    assert.equal(hFail.controller.isHost(), false);
+    assert.equal(hFail.controller.canControl(), false);
+    assert.equal(hFail.stats().heartbeatCalls, 0);
+    assert.equal(hFail.stats().requestStateCount, 0);
+    assert.equal(hFail.stats().getRoomCalls, 1);
+  });
+
+  await checkAsync('Duplicate connected callbacks and concurrent connected transitions coalesce cleanly; disconnect invalidates stale refresh', async () => {
+    const getRoomGate = deferred<HarnessRoom>();
+    const h = createHarness({
+      userId: 'user-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      initialStatus: 'reconnecting',
+      onGetRoom: () => getRoomGate.promise
+    });
+
+    // Transition 1: reconnecting -> connected
+    h.setStatus('connected');
+    h.controller.handleStatusChange('connected');
+    // Duplicate connected while already connected + concurrent reconcileRoom('connected')
+    h.controller.handleStatusChange('connected');
+    const coalesced = h.controller.reconcileRoom('connected');
+
+    assert.equal(h.stats().getRoomCalls, 1);
+
+    getRoomGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+    assert.equal(await coalesced, true);
+    await flushMicrotasks();
+
+    assert.equal(h.stats().getRoomCalls, 1);
+    assert.equal(h.registerKeyCalls.length, 1);
+    assert.equal(h.stats().requestStateCount, 1);
+    assert.equal(h.stats().notifyCount, 1);
+
+    // Calling handleStatusChange('connected') again while already connected is a no-op
+    h.controller.handleStatusChange('connected');
+    await flushMicrotasks();
+    assert.equal(h.stats().getRoomCalls, 1);
+
+    // Real disconnect flap mid-flight invalidates stale #1 and commits only fresh #2
+    const staleGate = deferred<HarnessRoom>();
+    let flapCall = 0;
+    const hFlap = createHarness({
+      userId: 'user-b',
+      initialStatus: 'reconnecting',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      onGetRoom: () => {
+        flapCall += 1;
+        if (flapCall === 1) return staleGate.promise;
+        return Promise.resolve({ ...mkRoom('user-c', 3), hostSeq: 2, hostPubkey: 'pk-c-3' });
+      }
+    });
+    hFlap.setStatus('connected');
+    hFlap.controller.handleStatusChange('connected');
+    hFlap.setStatus('reconnecting');
+    hFlap.controller.handleStatusChange('reconnecting');
+    hFlap.setStatus('connected');
+    hFlap.controller.handleStatusChange('connected');
+    await hFlap.controller.reconcileRoom('connected');
+
+    staleGate.resolve({ ...mkRoom('user-a', 1), hostSeq: 99, hostPubkey: 'pk-a-1' });
+    await flushMicrotasks();
+
+    assert.equal(hFlap.controller.getRoom().hostId, 'user-c');
+    assert.equal(hFlap.controller.getRoom().hostEpoch, 3);
+    assert.equal(hFlap.roomUpdates.some((r) => r.hostId === 'user-a'), false);
+    assert.equal(hFlap.stats().requestStateCount, 1);
+  });
+
+  await checkAsync('Stale refresh completion cannot overwrite newer host event or applyAuthoritativeRoom state', async () => {
+    const staleGate = deferred<HarnessRoom>();
+    let callNum = 0;
+    const h = createHarness({
+      userId: 'user-d',
+      clientId: 'cid-d',
+      initialStatus: 'reconnecting',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 1, hostPubkey: 'pk-a-1' },
+      onGetRoom: () => {
+        callNum += 1;
+        if (callNum === 1) return staleGate.promise;
+        return Promise.resolve({
+          ...mkRoom('user-c', 3),
+          hostSeq: 1,
+          hostPubkey: 'pk-c-3'
+        });
+      }
+    });
+
+    h.setStatus('connected');
+    h.controller.handleStatusChange('connected');
+    const hostOk = await h.controller.handleHostEvent();
+    assert.equal(hostOk, true);
+    assert.equal(h.controller.getRoom().hostId, 'user-c');
+    assert.equal(h.controller.getRoom().hostEpoch, 3);
+    // Pending connect sync is satisfied once by the superseding authoritative epoch-3 reconcile
+    assert.equal(h.stats().requestStateCount, 1);
+
+    staleGate.resolve({ ...mkRoom('user-a', 1), hostSeq: 99, hostPubkey: 'pk-a-1' });
+    await flushMicrotasks();
+
+    assert.equal(h.controller.getRoom().hostId, 'user-c');
+    assert.equal(h.controller.getRoom().hostEpoch, 3);
+    assert.equal(h.roomUpdates.some((r) => r.hostId === 'user-a'), false);
+    assert.equal(h.stats().requestStateCount, 1);
+
+    // Explicit applyAuthoritativeRoom also invalidates an in-flight handleHostEvent()
+    const eventGate = deferred<HarnessRoom>();
+    const hExplicit = createHarness({
+      userId: 'user-d',
+      clientId: 'cid-d',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      onGetRoom: () => eventGate.promise
+    });
+    const hostP = hExplicit.controller.handleHostEvent();
+    hExplicit.controller.applyAuthoritativeRoom({ ...mkRoom('user-d', 4), hostSeq: 0, hostPubkey: 'pk-d-4' });
+    eventGate.resolve({ ...mkRoom('user-c', 3), hostSeq: 0, hostPubkey: 'pk-c-3' });
+    assert.equal(await hostP, false);
+    assert.equal(hExplicit.controller.getRoom().hostId, 'user-d');
+    assert.equal(hExplicit.controller.getRoom().hostEpoch, 4);
+  });
+
+  await checkAsync('tickMonitor() enforces disconnect/presence/leader/verified gates, host-active non-loop, and expiry', async () => {
+    let nowMs = 5_000;
+    const baseRoom = { ...mkRoom('user-a', 1), expiresAt: 60_000, hostSeq: 0, hostPubkey: 'pk-a-1' };
+    let claimResult: HarnessRoom | Error = new Error('Current host is still active');
+    const h = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      now: () => nowMs,
+      initialStatus: 'offline',
+      initialRoom: baseRoom,
+      onClaimHost: async () => {
+        if (claimResult instanceof Error) throw claimResult;
+        return claimResult;
+      }
+    });
+
+    // Disconnected presence/monitor ticks must never advance hostMissing or claim host
+    h.controller.handlePresenceChange([mkPeer('user-b', 'cid-b', 1000)]);
+    await h.controller.tickMonitor();
+    nowMs += 10_000;
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 0);
+    assert.equal(h.stats().claimHostCalls, 0);
+
+    // Connected, but no fresh presence received after connect yet
+    h.setStatus('connected');
+    h.controller.handleStatusChange('connected');
+    await h.controller.reconcileRoom('connected');
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 0);
+
+    // Fresh presence missing self ('cid-b') must not advance hostMissing
+    h.controller.handlePresenceChange([mkPeer('user-c', 'cid-c', 2000)]);
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 0);
+
+    // Host present in peers resets/keeps hostMissing = 0
+    h.controller.handlePresenceChange([mkPeer('user-a', 'cid-a', 500), mkPeer('user-b', 'cid-b', 1000)]);
+    h.setPeers([mkPeer('user-a', 'cid-a', 500), mkPeer('user-b', 'cid-b', 1000)]);
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 0);
+
+    // Non-leader peer (user-c is list[0]) advances counter but must NOT call claimHost() on tick 2
+    h.setPeers([mkPeer('user-c', 'cid-c', 900), mkPeer('user-b', 'cid-b', 1000)]);
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 1);
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 2);
+    assert.equal(h.stats().claimHostCalls, 0);
+
+    // Leader peer reaches threshold when self is list[0]; failed claim ("Current host is still active") resets count without rapid retry
+    h.setPeers([mkPeer('user-b', 'cid-b', 1000), mkPeer('user-c', 'cid-c', 2000)]);
+    await h.controller.tickMonitor();
+    assert.equal(h.stats().claimHostCalls, 1);
+    assert.equal(h.controller.getHostMissingCount(), 0);
+    await h.controller.tickMonitor();
+    assert.equal(h.controller.getHostMissingCount(), 1);
+    assert.equal(h.stats().claimHostCalls, 1);
+
+    // Disconnect resets hostMissing
+    h.setStatus('offline');
+    h.controller.handleStatusChange('offline');
+    assert.equal(h.controller.getHostMissingCount(), 0);
+
+    // Room expiry triggers onRoomExpired
+    nowMs = 65_000;
+    await h.controller.tickMonitor();
+    assert.deepEqual(h.expiredErrors, ['This room has expired.']);
+  });
+
+  await checkAsync('dispose() during in-flight getRoom, claimHost, or registerHostPubKey cancels all post-dispose mutations and broadcasts', async () => {
+    // Subcase A: dispose while reconnect getRoom is in flight
+    const getRoomGate = deferred<HarnessRoom>();
+    const hRecon = createHarness({
+      userId: 'user-b',
+      initialStatus: 'reconnecting',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      onGetRoom: () => getRoomGate.promise
+    });
+    hRecon.setStatus('connected');
+    hRecon.controller.handleStatusChange('connected');
+    hRecon.controller.dispose();
+    getRoomGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+    await flushMicrotasks();
+
+    assert.equal(hRecon.roomUpdates.length, 0);
+    assert.equal(hRecon.baselineInits.length, 0);
+    assert.equal(hRecon.registerKeyCalls.length, 0);
+    assert.equal(hRecon.stats().heartbeatCalls, 0);
+    assert.equal(hRecon.stats().notifyCount, 0);
+    assert.equal(hRecon.stats().requestStateCount, 0);
+
+    // Subcase B: dispose while claimHost registerHostPubKey is in flight
+    const regGate = deferred<HarnessRoom>();
+    const hClaim = createHarness({
+      userId: 'user-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+      onRegisterHostPubKey: () => regGate.promise
+    });
+    const claimP = hClaim.controller.attemptHostClaim();
+    await flushMicrotasks();
+    // Claim already updated hostId/epoch locally unverified, before registerHostPubKey settles
+    assert.equal(hClaim.roomUpdates.length, 1);
+    hClaim.controller.dispose();
+    regGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: 'pk-b-2' });
+    const res = await claimP;
+
+    assert.equal(res, null);
+    assert.equal(hClaim.roomUpdates.length, 1);
+    assert.equal(hClaim.stats().notifyCount, 0);
+    assert.equal(hClaim.controller.getRoom().hostEpoch, 2);
+    assert.equal(hClaim.controller.getRoom().hostPubkey, null);
+    assert.equal(hClaim.controller.isAuthorityVerified(), false);
+  });
+
+  check('applyLiveHostOnly and applyAuthoritativeRoom keep hostOnly and canControl synchronized', () => {
+    const h = createHarness({
+      userId: 'user-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostOnly: false }
+    });
+    assert.equal(h.controller.canControl(), true);
+    h.controller.applyLiveHostOnly(true);
+    assert.equal(h.controller.getRoom().hostOnly, true);
+    assert.equal(h.controller.canControl(), false);
+    assert.deepEqual(h.hostOnlyUpdates, [true]);
+
+    h.controller.applyAuthoritativeRoom({ ...mkRoom('user-b', 2), hostOnly: true });
+    assert.equal(h.controller.isHost(), true);
+    assert.equal(h.controller.canControl(), true);
+  });
+
+  console.log('\n7b. ISS-07A.1 Recovery, Lifecycle Distinction, Race Closures & Runtime Integration');
+
+  await checkAsync('Post-claim key generation failure reconciles owner locally, suppresses heartbeat & duplicate claims, and recovers cleanly', async () => {
+    let genAttempt = 0;
+    const h = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 4, hostPubkey: 'pk-a-1', hostOnly: true },
+      retryDelayMs: 12,
+      maxRetryDelayMs: 30,
+      maxRecoveryAttempts: 3,
+      onClaimHost: async () => ({
+        ...mkRoom('user-b', 2),
+        hostSeq: 0,
+        hostPubkey: null,
+        hostOnly: true
+      }),
+      onGenerateHostKeyHandle: async () => {
+        genAttempt += 1;
+        if (genAttempt === 1) throw new Error('KeyStore temporarily busy');
+        return mkKey('pk-user-b-epoch2');
+      }
+    });
+
+    const first = await h.controller.attemptHostClaim();
+    assert.equal(first, null);
+    assert.equal(h.stats().claimHostCalls, 1);
+    assert.equal(h.controller.getRoom().hostId, 'user-b');
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.controller.isAuthorityVerified(), false);
+    assert.equal(h.controller.isHost(), false);
+    assert.equal(h.controller.canControl(), false);
+    assert.equal(h.stats().notifyCount, 0);
+
+    // Repeated monitor ticks while recovery is pending must not send heartbeats, re-claim, or schedule duplicates
+    await h.controller.tickMonitor();
+    await h.controller.tickMonitor();
+    assert.equal(h.stats().heartbeatCalls, 0);
+    assert.equal(h.stats().claimHostCalls, 1);
+
+    await waitForCondition(() => h.controller.isAuthorityVerified() && h.stats().notifyCount === 1);
+    assert.equal(h.stats().claimHostCalls, 1);
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.controller.getRoom().hostPubkey, 'pk-user-b-epoch2');
+    assert.equal(h.controller.isHost(), true);
+    assert.equal(h.controller.canControl(), true);
+    assert.equal(h.stats().notifyCount, 1);
+    assert.equal(h.stats().heartbeatCalls, 1);
+
+    await h.controller.tickMonitor();
+    assert.equal(h.stats().heartbeatCalls, 2);
+    h.controller.dispose();
+  });
+
+  await checkAsync('Post-claim key registration failure recovers via bounded backoff without a second claim or epoch bump', async () => {
+    let regAttempt = 0;
+    const h = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 2, hostPubkey: 'pk-a-1' },
+      retryDelayMs: 12,
+      maxRetryDelayMs: 30,
+      maxRecoveryAttempts: 3,
+      onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+      onRegisterHostPubKey: async (_roomId, pubkey, epoch) => {
+        regAttempt += 1;
+        if (regAttempt <= 2) throw new Error('503 transient gateway failure');
+        return { ...mkRoom('user-b', epoch), hostSeq: 0, hostPubkey: pubkey };
+      }
+    });
+
+    await h.controller.attemptHostClaim();
+    assert.equal(h.controller.getRoom().hostId, 'user-b');
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.controller.isAuthorityVerified(), false);
+    assert.equal(h.stats().notifyCount, 0);
+
+    await waitForCondition(() => h.controller.isAuthorityVerified() && h.stats().notifyCount === 1);
+    assert.equal(regAttempt, 3);
+    assert.equal(h.stats().claimHostCalls, 1);
+    assert.equal(h.controller.getRoom().hostEpoch, 2);
+    assert.equal(h.stats().notifyCount, 1);
+    h.controller.dispose();
+  });
+
+  await checkAsync('Ownership change before host-key recovery runs abandons old recovery without false broadcast', async () => {
+    let serverRoom: HarnessRoom = { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+    const h = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      retryDelayMs: 40,
+      maxRetryDelayMs: 80,
+      maxRecoveryAttempts: 3,
+      onClaimHost: async () => serverRoom,
+      onGetRoom: async () => serverRoom,
+      onRegisterHostPubKey: async () => {
+        throw new Error('temporary network error');
+      }
+    });
+
+    await h.controller.attemptHostClaim();
+    assert.equal(h.registerKeyCalls.length, 1);
+    assert.equal(h.controller.isRecoveryPending(), true);
+    assert.equal(h.stats().notifyCount, 0);
+
+    serverRoom = { ...mkRoom('user-c', 3), hostSeq: 1, hostPubkey: 'pk-c-3' };
+    assert.equal(await h.controller.handleHostEvent(), true);
+    assert.equal(h.controller.getRoom().hostId, 'user-c');
+    assert.equal(h.controller.getRoom().hostEpoch, 3);
+    assert.equal(h.controller.isRecoveryPending(), false);
+    assert.equal(h.controller.isAuthorityVerified(), true);
+    assert.equal(h.controller.isHost(), false);
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(h.registerKeyCalls.length, 1);
+    assert.equal(h.stats().notifyCount, 0);
+    h.controller.dispose();
+  });
+
+  await checkAsync('Initial connecting -> connected skips duplicate getRoom, respects Presence readiness, and distinguishes real reconnects', async () => {
+    // Subcase A: initial connecting -> connected defers requestState until self Presence arrives (no getRoom!)
+    const hInit = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialStatus: 'connecting',
+      initialRequestDelayMs: 40,
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' }
+    });
+    assert.equal(hInit.controller.getLifecyclePhase(), 'awaiting_initial_connect');
+
+    hInit.setStatus('connected');
+    hInit.controller.handleStatusChange('connected');
+    assert.equal(hInit.controller.getLifecyclePhase(), 'connected');
+    assert.equal(hInit.stats().getRoomCalls, 0);
+    assert.equal(hInit.stats().requestStateCount, 0);
+
+    // Duplicate connected stays a no-op
+    hInit.controller.handleStatusChange('connected');
+    await flushMicrotasks();
+    assert.equal(hInit.stats().getRoomCalls, 0);
+    assert.equal(hInit.stats().requestStateCount, 0);
+
+    // Presence without self keeps requestState waiting
+    hInit.controller.handlePresenceChange([mkPeer('user-a', 'cid-a', 500)]);
+    assert.equal(hInit.stats().requestStateCount, 0);
+
+    // Presence containing self fires initial requestState immediately with zero getRoom()
+    hInit.controller.handlePresenceChange([mkPeer('user-a', 'cid-a', 500), mkPeer('user-b', 'cid-b', 1000)]);
+    assert.equal(hInit.stats().requestStateCount, 1);
+    assert.equal(hInit.stats().getRoomCalls, 0);
+
+    // Later disconnect -> reconnect triggers full authoritative reconciliation
+    hInit.setStatus('reconnecting');
+    hInit.controller.handleStatusChange('reconnecting');
+    assert.equal(hInit.controller.getLifecyclePhase(), 'disconnected_after_join');
+    hInit.setStatus('connected');
+    hInit.controller.handleStatusChange('connected');
+    await hInit.controller.reconcileRoom('connected');
+    assert.equal(hInit.stats().getRoomCalls, 1);
+    assert.equal(hInit.stats().heartbeatCalls, 1);
+    assert.equal(hInit.stats().requestStateCount, 2);
+
+    // Subcase B: fallback timer fires requestState if Presence track never settles, and cancels on disconnect
+    const hFallback = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialStatus: 'connecting',
+      initialRequestDelayMs: 18,
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' }
+    });
+    hFallback.setStatus('connected');
+    hFallback.controller.handleStatusChange('connected');
+    assert.equal(hFallback.stats().requestStateCount, 0);
+    await waitForCondition(() => hFallback.stats().requestStateCount === 1);
+    assert.equal(hFallback.stats().getRoomCalls, 0);
+
+    const hCancel = createHarness({
+      userId: 'user-b',
+      clientId: 'cid-b',
+      initialStatus: 'connecting',
+      initialRequestDelayMs: 30,
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' }
+    });
+    hCancel.setStatus('connected');
+    hCancel.controller.handleStatusChange('connected');
+    hCancel.setStatus('reconnecting');
+    hCancel.controller.handleStatusChange('reconnecting');
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(hCancel.stats().requestStateCount, 0);
+    hInit.controller.dispose();
+    hFallback.controller.dispose();
+    hCancel.controller.dispose();
+  });
+
+  await checkAsync('Reconnect reconciliation retries transiently with bounded backoff, stops on permanent errors, and honors disconnect/dispose cancellation', async () => {
+    // Subcase A: transient failures recover and run heartbeat + requestState exactly once
+    let getAttempt = 0;
+    const hRecover = createHarness({
+      userId: 'user-c',
+      clientId: 'cid-c',
+      initialStatus: 'reconnecting',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 1, hostPubkey: 'pk-a-1', hostOnly: true },
+      retryDelayMs: 10,
+      maxRetryDelayMs: 25,
+      maxRecoveryAttempts: 4,
+      random: () => 0.5,
+      onGetRoom: async () => {
+        getAttempt += 1;
+        if (getAttempt <= 2) throw new Error('network timeout');
+        return { ...mkRoom('user-b', 2), hostSeq: 5, hostPubkey: 'pk-b-2', hostOnly: true };
+      }
+    });
+    hRecover.setStatus('connected');
+    hRecover.controller.handleStatusChange('connected');
+    await flushMicrotasks();
+    assert.equal(hRecover.controller.isAuthorityVerified(), false);
+    assert.equal(hRecover.controller.canControl(), false);
+    assert.equal(hRecover.controller.isRecoveryPending(), true);
+    await hRecover.controller.tickMonitor();
+    assert.equal(hRecover.stats().heartbeatCalls, 0);
+
+    await waitForCondition(() => hRecover.controller.isAuthorityVerified() && hRecover.stats().requestStateCount === 1);
+    assert.equal(getAttempt, 3);
+    assert.equal(hRecover.controller.getRoom().hostId, 'user-b');
+    assert.equal(hRecover.controller.getRoom().hostEpoch, 2);
+    assert.equal(hRecover.stats().heartbeatCalls, 1);
+    assert.equal(hRecover.stats().requestStateCount, 1);
+    assert.ok(hRecover.events.indexOf('heartbeat:1') < hRecover.events.indexOf('requestState:1'));
+    hRecover.controller.dispose();
+
+    // Subcase B: persistent failures respect retry bound (1 initial + maxRecoveryAttempts)
+    const hBound = createHarness({
+      userId: 'user-c',
+      clientId: 'cid-c',
+      initialStatus: 'offline',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      retryDelayMs: 8,
+      maxRetryDelayMs: 16,
+      maxRecoveryAttempts: 2,
+      onGetRoom: async () => {
+        throw new Error('503 temporary outage');
+      }
+    });
+    hBound.setStatus('connected');
+    hBound.controller.handleStatusChange('connected');
+    await waitForCondition(() => !hBound.controller.isRecoveryPending() && hBound.stats().getRoomCalls === 3);
+    await new Promise((r) => setTimeout(r, 40));
+    await hBound.controller.tickMonitor();
+    assert.equal(hBound.stats().getRoomCalls, 3);
+    assert.equal(hBound.controller.isAuthorityVerified(), false);
+    hBound.controller.dispose();
+
+    // Subcase C: permanent errors classified accurately and trigger zero retries
+    assert.equal(classifyAuthorityError(new Error('Not a member of this room')), 'permanent_auth');
+    assert.equal(classifyAuthorityError(new Error('JWT expired')), 'permanent_auth');
+    assert.equal(classifyAuthorityError(Object.assign(new Error('Forbidden'), { status: 403 })), 'permanent_auth');
+    assert.equal(classifyAuthorityError(Object.assign(new Error('Unauthorized'), { code: 'PGRST301' })), 'permanent_auth');
+    assert.equal(classifyAuthorityError(new Error('Room not found or expired')), 'expired');
+    assert.equal(classifyAuthorityError(new Error('network reset')), 'transient');
+
+    const hPerm = createHarness({
+      userId: 'user-c',
+      initialStatus: 'offline',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      retryDelayMs: 8,
+      maxRecoveryAttempts: 3,
+      onGetRoom: async () => {
+        throw new Error('Room not found or expired');
+      }
+    });
+    hPerm.setStatus('connected');
+    hPerm.controller.handleStatusChange('connected');
+    await flushMicrotasks();
+    assert.equal(hPerm.controller.isRecoveryPending(), false);
+    assert.deepEqual(hPerm.expiredErrors, ['This room has expired.']);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(hPerm.stats().getRoomCalls, 1);
+    hPerm.controller.dispose();
+
+    // Subcase D: disconnect and dispose both cancel armed retry timers cleanly
+    const hDiscCancel = createHarness({
+      userId: 'user-c',
+      initialStatus: 'offline',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      retryDelayMs: 25,
+      maxRecoveryAttempts: 3,
+      onGetRoom: async () => {
+        throw new Error('transient');
+      }
+    });
+    hDiscCancel.setStatus('connected');
+    hDiscCancel.controller.handleStatusChange('connected');
+    await flushMicrotasks();
+    assert.equal(hDiscCancel.controller.isRecoveryPending(), true);
+    hDiscCancel.setStatus('reconnecting');
+    hDiscCancel.controller.handleStatusChange('reconnecting');
+    assert.equal(hDiscCancel.controller.isRecoveryPending(), false);
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(hDiscCancel.stats().getRoomCalls, 1);
+    hDiscCancel.controller.dispose();
+  });
+
+  await checkAsync('Disconnect during claimHost, concurrent host event during registerHostPubKey, and superseded hung claims behave safely', async () => {
+    // Race A: disconnect while claimHost HTTP RPC is pending cannot verify or broadcast while offline
+    const claimGate = deferred<HarnessRoom>();
+    let reconnectGetCalls = 0;
+    const hDiscClaim = createHarness({
+      userId: 'user-b',
+      initialStatus: 'connected',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      onClaimHost: () => claimGate.promise,
+      onGetRoom: async () => {
+        reconnectGetCalls += 1;
+        return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+      }
+    });
+    const claimP = hDiscClaim.controller.attemptHostClaim();
+    hDiscClaim.setStatus('reconnecting');
+    hDiscClaim.controller.handleStatusChange('reconnecting');
+    claimGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+    assert.equal(await claimP, null);
+    assert.equal(hDiscClaim.controller.getRoom().hostId, 'user-a');
+    assert.equal(hDiscClaim.controller.isAuthorityVerified(), false);
+    assert.equal(hDiscClaim.stats().notifyCount, 0);
+    assert.equal(hDiscClaim.registerKeyCalls.length, 0);
+
+    // Reconnecting completes key registration and emits host once online
+    hDiscClaim.setStatus('connected');
+    hDiscClaim.controller.handleStatusChange('connected');
+    await hDiscClaim.controller.reconcileRoom('connected');
+    assert.equal(reconnectGetCalls, 1);
+    assert.equal(hDiscClaim.controller.getRoom().hostId, 'user-b');
+    assert.equal(hDiscClaim.controller.isAuthorityVerified(), true);
+    assert.equal(hDiscClaim.controller.isHost(), true);
+    assert.equal(hDiscClaim.stats().notifyCount, 1);
+    hDiscClaim.controller.dispose();
+
+    // Race B: concurrent handleHostEvent() during registerHostPubKey for the SAME epoch emits host strictly ONCE
+    const regGate = deferred<HarnessRoom>();
+    let currentServerRoom: HarnessRoom = { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+    const hOverlap = createHarness({
+      userId: 'user-b',
+      initialRoom: currentServerRoom,
+      onClaimHost: async () => {
+        currentServerRoom = { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        return currentServerRoom;
+      },
+      onRegisterHostPubKey: async (_rid, pubkey, epoch) => {
+        const res = await regGate.promise;
+        currentServerRoom = { ...res, hostPubkey: pubkey, hostEpoch: epoch };
+        return currentServerRoom;
+      },
+      onGetRoom: async () => currentServerRoom
+    });
+    const claimOverlapP = hOverlap.controller.attemptHostClaim();
+    await flushMicrotasks();
+    const hostEventP = hOverlap.controller.handleHostEvent();
+    regGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+    await Promise.all([claimOverlapP, hostEventP]);
+    assert.equal(hOverlap.controller.isHost(), true);
+    assert.equal(hOverlap.stats().notifyCount, 1);
+    hOverlap.controller.dispose();
+
+    // Race C: hung claimInFlight superseded by applyAuthoritativeRoom (epoch 3) cannot block future claims or overwrite epoch 3
+    const hungClaim = deferred<HarnessRoom>();
+    let claimSeq = 0;
+    const hHung = createHarness({
+      userId: 'user-b',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      onClaimHost: () => {
+        claimSeq += 1;
+        if (claimSeq === 1) return hungClaim.promise;
+        return Promise.resolve({ ...mkRoom('user-b', 4), hostSeq: 0, hostPubkey: null });
+      }
+    });
+    const pHung = hHung.controller.attemptHostClaim();
+    hHung.controller.applyAuthoritativeRoom({ ...mkRoom('user-c', 3), hostSeq: 0, hostPubkey: 'pk-c-3' });
+    const nextClaim = await hHung.controller.attemptHostClaim();
+    assert.equal(nextClaim?.hostEpoch, 4);
+    assert.equal(hHung.controller.isHost(), true);
+    hungClaim.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+    assert.equal(await pHung, null);
+    assert.equal(hHung.controller.getRoom().hostEpoch, 4);
+    hHung.controller.dispose();
+
+    // Race D: older failing reconcileRoom cannot cancel newer active recovery or wipe pendingConnectSync
+    const slowFailGate = deferred<HarnessRoom>();
+    let raceCall = 0;
+    const hStaleErr = createHarness({
+      userId: 'user-c',
+      initialStatus: 'reconnecting',
+      initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+      retryDelayMs: 15,
+      maxRecoveryAttempts: 3,
+      onGetRoom: () => {
+        raceCall += 1;
+        if (raceCall === 1) return slowFailGate.promise;
+        if (raceCall === 2) return Promise.reject(new Error('transient #2'));
+        return Promise.resolve({ ...mkRoom('user-d', 2), hostSeq: 3, hostPubkey: 'pk-d-2' });
+      }
+    });
+    hStaleErr.setStatus('connected');
+    hStaleErr.controller.handleStatusChange('connected');
+    // Force a newer host event which fails transiently and arms recovery
+    await hStaleErr.controller.handleHostEvent();
+    assert.equal(hStaleErr.controller.isRecoveryPending(), true);
+    slowFailGate.reject(new Error('Room not found or expired'));
+    await flushMicrotasks();
+    assert.deepEqual(hStaleErr.expiredErrors, []);
+    await waitForCondition(() => hStaleErr.controller.isAuthorityVerified() && hStaleErr.stats().requestStateCount === 1);
+    assert.equal(hStaleErr.controller.getRoom().hostId, 'user-d');
+    hStaleErr.controller.dispose();
+  });
+
+  check('applyAuthoritativeRoom keeps authority unverified if transport disconnected while RPC was in flight', () => {
+    const h = createHarness({
+      userId: 'user-a',
+      initialStatus: 'connected',
+      initialRoom: { ...mkRoom('user-a', 1), hostOnly: false, hostPubkey: 'pk-a-1' }
+    });
+    assert.equal(h.controller.isAuthorityVerified(), true);
+    h.setStatus('reconnecting');
+    h.controller.handleStatusChange('reconnecting');
+    h.controller.applyAuthoritativeRoom({ ...mkRoom('user-a', 1), hostOnly: true, hostPubkey: 'pk-a-1' });
+
+    assert.equal(h.controller.getRoom().hostOnly, true);
+    assert.equal(h.controller.isAuthorityVerified(), false);
+    assert.equal(h.controller.isHost(), false);
+    assert.equal(h.controller.canControl(), false);
+    h.controller.dispose();
+  });
+
+  await checkAsync('Runtime integration (wireRoomSessionRuntime + LocalTransport + SyncService + Web Crypto + demo roomApi) handles takeover and former-host return', async () => {
+    const prevLocal = (globalThis as any).localStorage;
+    const localMem: Record<string, string> = {};
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => localMem[k] ?? null,
+      setItem: (k: string, v: string) => { localMem[k] = v; },
+      removeItem: (k: string) => { delete localMem[k]; },
+      clear: () => { for (const k of Object.keys(localMem)) delete localMem[k]; }
+    };
+    resetSecReplayCache();
+    await hostKeyStore.clearKey('dummy').catch(() => {});
+
+    try {
+      // Tab A creates a room as host (stored demo uid 'tab-a-uid')
+      sessionMem['at_demo_uid'] = 'tab-a-uid';
+      let created = await createDemoRoom('HostA');
+      const hostKeyA = await realGenerateHostKeyHandle(created.id);
+      created = await registerDemoPubKey(created.id, hostKeyA.publicKeyStr, created.hostEpoch ?? 1);
+      created = await setDemoHostOnly(created.id, true);
+
+      // Switch demo identity to Guest B when creating Guest runtime later, keeping per-tab wrapped roomApi
+      const mkApiForUser = (uidStr: string) => ({
+        getRoom: async (rid: string) => {
+          sessionMem['at_demo_uid'] = uidStr;
+          return getDemoRoom(rid);
+        },
+        // Demo roomApi.claimHost delegates to transferHost (requiring old host uid); mirror server claim_host RPC semantics in local storage.
+        claimHost: async (rid: string) => {
+          sessionMem['at_demo_uid'] = uidStr;
+          const rooms = JSON.parse(localMem['at_demo_rooms'] || '{}');
+          const cur = rooms[rid];
+          if (!cur) throw new Error('Room not found');
+          const updated: HarnessRoom = {
+            ...cur,
+            hostId: uidStr,
+            hostPubkey: null,
+            hostEpoch: (cur.hostEpoch || 1) + 1,
+            hostSeq: 0
+          };
+          rooms[rid] = updated;
+          localMem['at_demo_rooms'] = JSON.stringify(rooms);
+          return updated;
+        },
+        heartbeat: async (rid: string) => {
+          sessionMem['at_demo_uid'] = uidStr;
+          await demoHeartbeat(rid);
+        },
+        getHostKeyHandle: async (rid: string) => hostKeyStore.getKey(rid),
+        generateHostKeyHandle: realGenerateHostKeyHandle,
+        registerHostPubKey: async (rid: string, pub: string, epoch: number) => {
+          sessionMem['at_demo_uid'] = uidStr;
+          return registerDemoPubKey(rid, pub, epoch);
+        },
+        updatePlayback: async (rid: string, op: string, t: number, p: boolean, src?: any, seq?: number) => {
+          sessionMem['at_demo_uid'] = uidStr;
+          return updateDemoPlayback(rid, op, t, p, src, seq);
+        }
+      });
+
+      const transportA = new LocalTransport(created.id);
+      const transportB = new LocalTransport(created.id);
+      const roomRefA: { current: HarnessRoom | null } = { current: created };
+      const peersRefA: { current: HarnessPeer[] } = { current: [] };
+      const hostOnlyRefA = { current: true };
+      const roomRefB: { current: HarnessRoom | null } = { current: created };
+      const peersRefB: { current: HarnessPeer[] } = { current: [] };
+      const hostOnlyRefB = { current: true };
+
+      // Wrap hostKeyStore reads per user identity so Host A and Guest B isolate their local keys in one Node process
+      const userKeyA = hostKeyA;
+      let userKeyB: Awaited<ReturnType<typeof realGenerateHostKeyHandle>> | null = null;
+      const apiA = {
+        ...mkApiForUser('tab-a-uid'),
+        getHostKeyHandle: async () => userKeyA,
+        generateHostKeyHandle: async () => userKeyA
+      };
+      const apiB = {
+        ...mkApiForUser('tab-b-uid'),
+        getHostKeyHandle: async () => userKeyB,
+        generateHostKeyHandle: async (rid: string) => {
+          userKeyB = await realGenerateHostKeyHandle(rid);
+          return userKeyB;
+        }
+      };
+
+      const runtimeA = wireRoomSessionRuntime({
+        roomId: created.id,
+        userId: 'tab-a-uid',
+        initialRoom: created,
+        initialAuthorityVerified: true,
+        initialBaselineSeq: 0,
+        profile: { nickname: 'HostA', avatar: '🌸|#f4a6c0' },
+        transport: transportA,
+        roomRef: roomRefA,
+        peersRef: peersRefA,
+        hostOnlyRef: hostOnlyRefA,
+        isDisposed: () => false,
+        onRoomUpdated: () => {},
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: () => {},
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: () => {},
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: apiA,
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 50, retryDelayMs: 10, maxRecoveryAttempts: 3 }
+      });
+
+      await runtimeA.sync.setSource({ kind: 'mp4', url: 'https://example.com/ep1.mp4', title: 'Episode 1' });
+      let guestSource: string | null = null;
+      const runtimeB = wireRoomSessionRuntime({
+        roomId: created.id,
+        userId: 'tab-b-uid',
+        initialRoom: created,
+        initialAuthorityVerified: true,
+        initialBaselineSeq: 0,
+        profile: { nickname: 'GuestB', avatar: '🦊|#ffb86b' },
+        transport: transportB,
+        roomRef: roomRefB,
+        peersRef: peersRefB,
+        hostOnlyRef: hostOnlyRefB,
+        isDisposed: () => false,
+        onRoomUpdated: () => {},
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: () => {},
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: (s) => { guestSource = s?.title ?? null; },
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: apiB,
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 50, retryDelayMs: 10, maxRecoveryAttempts: 3 }
+      });
+
+      await waitForCondition(() => guestSource === 'Episode 1');
+      assert.equal(runtimeA.authority.isHost(), true);
+      assert.equal(runtimeB.authority.isHost(), false);
+      assert.equal(runtimeB.authority.canControl(), false);
+
+      // Simulate Host A backgrounding/dropping and losing Presence from B's view
+      runtimeA.authority.handleStatusChange('offline');
+      peersRefB.current = peersRefB.current.filter((p) => p.userId !== 'tab-a-uid');
+      await runtimeB.authority.tickMonitor();
+      assert.equal(runtimeB.authority.getHostMissingCount(), 1);
+      await runtimeB.authority.tickMonitor();
+
+      assert.equal(runtimeB.authority.isHost(), true);
+      assert.equal(runtimeB.authority.isAuthorityVerified(), true);
+      assert.equal(runtimeB.authority.getRoom().hostEpoch, 2);
+
+      // New host B signs a command in epoch 2; returning former host A reconnects, demotes, and accepts epoch 2
+      runtimeA.authority.handleStatusChange('connected');
+      await runtimeA.authority.reconcileRoom('connected');
+      assert.equal(runtimeA.authority.isHost(), false);
+      assert.equal(runtimeA.authority.canControl(), false);
+      assert.equal(runtimeA.authority.getRoom().hostEpoch, 2);
+
+      await runtimeB.sync.seek(42);
+      await waitForCondition(() => Math.abs(runtimeA.sync.currentTime() - 42) < 0.1);
+      assert.equal(Math.round(runtimeA.sync.currentTime()), 42);
+
+      // Verify old epoch-1 packet signed by former host A is strictly rejected under epoch 2 verification
+      const staleEpoch1Auth = await realSignPlaybackPayload(userKeyA.privateKey, {
+        roomId: created.id,
+        hostId: 'tab-a-uid',
+        op: 'play',
+        time: 99,
+        playing: true,
+        seq: 10,
+        epoch: 1
+      });
+      const replayAccepted = await realVerifyPlaybackSignature(
+        runtimeA.authority.getRoom().hostPubkey,
+        { op: 'play', time: 99, playing: true },
+        staleEpoch1Auth,
+        { expectedRoomId: created.id, expectedHostId: 'tab-b-uid', expectedEpoch: 2 }
+      );
+      assert.equal(replayAccepted, false);
+
+      runtimeA.cleanup();
+      runtimeB.cleanup();
+    } finally {
+      (globalThis as any).localStorage = prevLocal;
+      resetSecReplayCache();
+    }
+  });
+
+  console.log('\n7c. ISS-07A.2 Bounded Recovery Budget, Ownership Convergence & Deterministic Fake Clock');
+
+  const withFakeClock = async (
+    fn: (ctl: {
+      advanceBy: (ms: number) => Promise<void>;
+      flush: () => Promise<void>;
+      scheduledDelays: number[];
+      pendingCount: () => number;
+    }) => Promise<void>
+  ) => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origDateNow = Date.now;
+    let fakeNow = origDateNow();
+    let nextId = 1;
+    const timers = new Map<number, { fn: () => void; fireAt: number }>();
+    const scheduledDelays: number[] = [];
+
+    const flush = async () => {
+      for (let i = 0; i < 16; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const advanceBy = async (ms: number) => {
+      const target = fakeNow + ms;
+      while (true) {
+        let next: [number, { fn: () => void; fireAt: number }] | null = null;
+        for (const entry of timers.entries()) {
+          if (entry[1].fireAt <= target && (!next || entry[1].fireAt < next[1].fireAt)) {
+            next = entry;
+          }
+        }
+        if (!next) break;
+        const [id, t] = next;
+        timers.delete(id);
+        fakeNow = t.fireAt;
+        t.fn();
+        await flush();
+      }
+      fakeNow = target;
+    };
+
+    Date.now = () => fakeNow;
+    (globalThis as any).setTimeout = (cb: () => void, delay = 0) => {
+      const d = Math.max(0, Number(delay) || 0);
+      scheduledDelays.push(d);
+      const id = nextId++;
+      timers.set(id, { fn: cb, fireAt: fakeNow + d });
+      return id;
+    };
+    (globalThis as any).clearTimeout = (id: unknown) => {
+      timers.delete(Number(id));
+    };
+
+    try {
+      await fn({
+        advanceBy,
+        flush,
+        scheduledDelays,
+        pendingCount: () => timers.size
+      });
+    } finally {
+      Date.now = origDateNow;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  };
+
+  await checkAsync('Default production recovery schedule fits comfortably within 30s server liveness window (4 retries, <=15s cumulative)', async () => {
+    await withFakeClock(async ({ advanceBy, flush, scheduledDelays, pendingCount }) => {
+      const makeRawController = (randomVal: number) => {
+        const registerKeyCalls: Array<{ epoch: number; pubkey: string }> = [];
+        const ctrl = createRoomAuthorityController({
+          roomId: 'room-timing-default',
+          userId: 'user-b',
+          initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+          getClientId: () => 'cid-b',
+          getStatus: () => 'connected',
+          getPeers: () => [mkPeer('user-b', 'cid-b', 1000)],
+          random: () => randomVal,
+          getRoomApi: {
+            getRoom: async () => ctrl.getRoom(),
+            claimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+            heartbeat: async () => {},
+            getHostKeyHandle: async () => mkKey('pk-user-b-2'),
+            generateHostKeyHandle: async () => mkKey('pk-user-b-2'),
+            registerHostPubKey: async (_rid, pubkey, epoch) => {
+              registerKeyCalls.push({ epoch, pubkey });
+              throw new Error('503 transient gateway failure');
+            }
+          },
+          initSequenceBaseline: async () => {},
+          onRoomUpdated: () => {},
+          onHostOnlyUpdated: () => {},
+          onRequestState: () => {},
+          onNotifyHostChanged: () => {}
+        });
+        return { ctrl, registerKeyCalls };
+      };
+
+      // Max jitter (random = 1.0): 1000 + 2000 + 4000 + 8000 = 15000ms
+      const upper = makeRawController(1.0);
+      await upper.ctrl.attemptHostClaim();
+      await flush();
+      assert.equal(upper.registerKeyCalls.length, 1);
+      assert.equal(upper.ctrl.isRecoveryPending(), true);
+
+      await advanceBy(1000);
+      assert.equal(upper.registerKeyCalls.length, 2);
+      await advanceBy(2000);
+      assert.equal(upper.registerKeyCalls.length, 3);
+      await advanceBy(4000);
+      assert.equal(upper.registerKeyCalls.length, 4);
+      await advanceBy(8000);
+      assert.equal(upper.registerKeyCalls.length, 5);
+
+      // Exhausted after 4 retries: no 5th retry scheduled even well past 60s
+      assert.equal(upper.ctrl.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      await advanceBy(60_000);
+      assert.equal(upper.registerKeyCalls.length, 5);
+
+      assert.deepEqual(scheduledDelays, [1000, 2000, 4000, 8000]);
+      const cumulativeUpperMs = scheduledDelays.reduce((sum, d) => sum + d, 0);
+      assert.equal(cumulativeUpperMs, 15_000);
+      assert.ok(cumulativeUpperMs < 20_000);
+      upper.ctrl.dispose();
+
+      // Min jitter (random = 0.0): 800 + 1600 + 3200 + 6400 = 12000ms
+      scheduledDelays.length = 0;
+      const lower = makeRawController(0.0);
+      await lower.ctrl.attemptHostClaim();
+      await flush();
+      await advanceBy(15_000);
+      assert.equal(lower.registerKeyCalls.length, 5);
+      assert.equal(lower.ctrl.isRecoveryPending(), false);
+      assert.deepEqual(scheduledDelays, [800, 1600, 3200, 6400]);
+      assert.equal(scheduledDelays.reduce((sum, d) => sum + d, 0), 12_000);
+      lower.ctrl.dispose();
+    });
+  });
+
+  await checkAsync('Final-retry ownership_mismatch still triggers getRoom() reconciliation and adopts newer owner cleanly', async () => {
+    await withFakeClock(async ({ advanceBy, flush, pendingCount }) => {
+      let regCall = 0;
+      let getRoomCalls = 0;
+      let serverRoom: HarnessRoom = { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+      const h = createHarness({
+        userId: 'user-b',
+        clientId: 'cid-b',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1', hostOnly: true },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1,
+        onClaimHost: async () => serverRoom,
+        onRegisterHostPubKey: async () => {
+          regCall += 1;
+          if (regCall <= 4) {
+            throw new Error('503 temporary outage');
+          }
+          // On 4th (final) retry, user-c already claimed epoch 3 on the server
+          serverRoom = { ...mkRoom('user-c', 3), hostSeq: 2, hostPubkey: 'pk-c-3', hostOnly: true };
+          throw new Error('Only the current host can register a host key');
+        },
+        onGetRoom: async () => {
+          getRoomCalls += 1;
+          return serverRoom;
+        }
+      });
+
+      await h.controller.attemptHostClaim();
+      await flush();
+      assert.equal(regCall, 1);
+      assert.equal(getRoomCalls, 0);
+
+      // Retries 1, 2, 3 fail transiently (delays 100, 200, 400 -> consumes all 3 -> schedules 4th at 800)
+      await advanceBy(100 + 200 + 400);
+      assert.equal(regCall, 4);
+      assert.equal(getRoomCalls, 0);
+
+      // 4th (final) retry detects ownership_mismatch -> must trigger getRoom() and adopt user-c epoch 3
+      await advanceBy(800);
+      assert.equal(regCall, 5);
+      assert.equal(getRoomCalls, 1);
+      assert.equal(h.controller.getRoom().hostId, 'user-c');
+      assert.equal(h.controller.getRoom().hostEpoch, 3);
+      assert.equal(h.controller.getRoom().hostPubkey, 'pk-c-3');
+      assert.equal(h.controller.isAuthorityVerified(), true);
+      assert.equal(h.controller.isHost(), false);
+      assert.equal(h.controller.canControl(), false);
+      assert.equal(h.stats().notifyCount, 0);
+      assert.equal(h.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      h.controller.dispose();
+    });
+  });
+
+  await checkAsync('ownership_mismatch inside reconcile mode consumes exactly one budget unit per failure without double increment', async () => {
+    await withFakeClock(async ({ advanceBy, flush, scheduledDelays, pendingCount }) => {
+      let getCalls = 0;
+      let regCalls = 0;
+      const h = createHarness({
+        userId: 'user-b',
+        clientId: 'cid-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1,
+        onGetRoom: async () => {
+          getCalls += 1;
+          return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        },
+        onRegisterHostPubKey: async () => {
+          regCalls += 1;
+          throw new Error('Stale host epoch; key registration rejected');
+        }
+      });
+
+      h.setStatus('connected');
+      h.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(getCalls, 1);
+      assert.equal(regCalls, 1);
+      assert.deepEqual(scheduledDelays, [100]);
+
+      await advanceBy(100);
+      assert.equal(getCalls, 2);
+      assert.equal(regCalls, 2);
+      assert.deepEqual(scheduledDelays, [100, 200]);
+
+      await advanceBy(200);
+      assert.equal(getCalls, 3);
+      assert.equal(regCalls, 3);
+      assert.deepEqual(scheduledDelays, [100, 200, 400]);
+
+      await advanceBy(400);
+      assert.equal(getCalls, 4);
+      assert.equal(regCalls, 4);
+      assert.deepEqual(scheduledDelays, [100, 200, 400, 800]);
+
+      // Exhausted after 4th reconcile attempt + 1 bounded read-only final ownership probe (no 6th registerHostPubKey)
+      await advanceBy(800);
+      assert.equal(getCalls, 6);
+      assert.equal(regCalls, 5);
+      assert.equal(h.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+
+      await advanceBy(10_000);
+      assert.equal(getCalls, 6);
+      assert.equal(regCalls, 5);
+      assert.equal(h.controller.isAuthorityVerified(), false);
+      assert.equal(h.stats().notifyCount, 0);
+      h.controller.dispose();
+    });
+  });
+
+  await checkAsync('Alternating host_key transient and ownership_mismatch reconcile errors do not reset budget or loop', async () => {
+    await withFakeClock(async ({ advanceBy, flush, scheduledDelays, pendingCount }) => {
+      let regCalls = 0;
+      let getCalls = 0;
+      const h = createHarness({
+        userId: 'user-b',
+        clientId: 'cid-b',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1,
+        onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+        onGetRoom: async () => {
+          getCalls += 1;
+          return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        },
+        onRegisterHostPubKey: async () => {
+          regCalls += 1;
+          // Alternate transient and ownership_mismatch failures across retries & convergence checks
+          if (regCalls % 2 === 1) {
+            throw new Error('503 transient gateway failure');
+          }
+          throw new Error('Only the current host can register a host key');
+        }
+      });
+
+      await h.controller.attemptHostClaim(); // regCalls=1 (transient) -> arms retry 1 (100ms)
+      await flush();
+      assert.deepEqual(scheduledDelays, [100]);
+
+      await advanceBy(100); // retry 1 -> regCalls=2 (mismatch) -> getRoom #1 -> regCalls=3 (transient) -> retry 2 (200ms)
+      assert.deepEqual(scheduledDelays, [100, 200]);
+
+      await advanceBy(200); // retry 2 -> regCalls=4 (mismatch) -> getRoom #2 -> regCalls=5 (transient) -> retry 3 (400ms)
+      assert.deepEqual(scheduledDelays, [100, 200, 400]);
+
+      await advanceBy(400); // retry 3 -> regCalls=6 (mismatch) -> getRoom #3 -> regCalls=7 (transient) -> retry 4 (800ms)
+      assert.deepEqual(scheduledDelays, [100, 200, 400, 800]);
+
+      await advanceBy(800); // retry 4 -> regCalls=8 (mismatch) -> getRoom #4 -> regCalls=9 (transient) -> exhausted!
+      assert.equal(h.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      assert.deepEqual(scheduledDelays, [100, 200, 400, 800]);
+
+      const settledGet = getCalls;
+      const settledReg = regCalls;
+      await advanceBy(30_000);
+      assert.equal(getCalls, settledGet);
+      assert.equal(regCalls, settledReg);
+      assert.equal(h.controller.isAuthorityVerified(), false);
+      assert.equal(h.stats().notifyCount, 0);
+      h.controller.dispose();
+    });
+  });
+
+  await checkAsync('Fake-clock recovery cancellation on newer epoch, disconnect, and dispose leaves zero leaked timers or stale overrides', async () => {
+    await withFakeClock(async ({ advanceBy, flush, pendingCount }) => {
+      // Case A: stale in-flight getRoom rejection after disconnect + reconnect cannot clear new connection timer
+      const oldGetGate = deferred<HarnessRoom>();
+      let call = 0;
+      const hConnRace = createHarness({
+        userId: 'user-c',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 400,
+        maxRecoveryAttempts: 3,
+        random: () => 1,
+        onGetRoom: () => {
+          call += 1;
+          if (call === 1) return oldGetGate.promise;
+          if (call === 2) return Promise.reject(new Error('transient conn 2'));
+          return Promise.resolve({ ...mkRoom('user-d', 3), hostSeq: 1, hostPubkey: 'pk-d-3' });
+        }
+      });
+
+      // Connection 1 starts pending getRoom
+      hConnRace.setStatus('connected');
+      hConnRace.controller.handleStatusChange('connected');
+      await flush();
+      // Drop and reconnect -> arms retry timer on connection 2 after call #2 rejects transiently
+      hConnRace.setStatus('reconnecting');
+      hConnRace.controller.handleStatusChange('reconnecting');
+      hConnRace.setStatus('connected');
+      hConnRace.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(pendingCount(), 1);
+      assert.equal(hConnRace.controller.isRecoveryPending(), true);
+
+      // Late permanent rejection from stale connection 1 must NOT cancel connection 2 timer or mark expired
+      oldGetGate.reject(new Error('Room not found or expired'));
+      await flush();
+      assert.equal(pendingCount(), 1);
+      assert.equal(hConnRace.expiredErrors.length, 0);
+
+      // Advance fake clock 100ms -> connection 2 retry recovers epoch 3 cleanly
+      await advanceBy(100);
+      assert.equal(hConnRace.controller.getRoom().hostId, 'user-d');
+      assert.equal(hConnRace.controller.getRoom().hostEpoch, 3);
+      assert.equal(hConnRace.controller.isAuthorityVerified(), true);
+      assert.equal(pendingCount(), 0);
+      hConnRace.controller.dispose();
+
+      // Case B: higher epoch via applyAuthoritativeRoom cancels pending host_key retry timer cleanly
+      const hEpochCancel = createHarness({
+        userId: 'user-b',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 400,
+        maxRecoveryAttempts: 3,
+        onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+        onRegisterHostPubKey: async () => {
+          throw new Error('503 transient');
+        }
+      });
+      await hEpochCancel.controller.attemptHostClaim();
+      await flush();
+      assert.equal(pendingCount(), 1);
+      hEpochCancel.controller.applyAuthoritativeRoom({ ...mkRoom('user-c', 4), hostSeq: 0, hostPubkey: 'pk-c-4' });
+      assert.equal(pendingCount(), 0);
+      assert.equal(hEpochCancel.controller.isRecoveryPending(), false);
+      await advanceBy(5_000);
+      assert.equal(hEpochCancel.registerKeyCalls.length, 1);
+      assert.equal(hEpochCancel.controller.getRoom().hostEpoch, 4);
+      hEpochCancel.controller.dispose();
+
+      // Case C: dispose clears pending timer cleanly
+      const hDisp = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        onGetRoom: async () => Promise.reject(new Error('transient'))
+      });
+      hDisp.setStatus('connected');
+      hDisp.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(pendingCount(), 1);
+      hDisp.controller.dispose();
+      assert.equal(pendingCount(), 0);
+      await advanceBy(5_000);
+      assert.equal(hDisp.stats().getRoomCalls, 1);
+
+      // Case D: reconnect recovery that falls back to host_key still completes deferred heartbeat + onRequestState
+      let reconRegCalls = 0;
+      const hConnHostKey = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: 'pk-b-2' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 400,
+        maxRecoveryAttempts: 3,
+        random: () => 1.0,
+        onGetRoom: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+        onRegisterHostPubKey: async (_rid, pubkey, epoch) => {
+          reconRegCalls += 1;
+          if (reconRegCalls === 1) throw new Error('503 transient during reconnect key sync');
+          return { ...mkRoom('user-b', epoch), hostSeq: 0, hostPubkey: pubkey };
+        }
+      });
+      hConnHostKey.controller.handleStatusChange('connected');
+      hConnHostKey.setStatus('reconnecting');
+      hConnHostKey.controller.handleStatusChange('reconnecting');
+      hConnHostKey.setStatus('connected');
+      hConnHostKey.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(hConnHostKey.controller.isAuthorityVerified(), false);
+      assert.equal(hConnHostKey.stats().heartbeatCalls, 0);
+      assert.equal(hConnHostKey.stats().requestStateCount, 0);
+      await advanceBy(100);
+      assert.equal(hConnHostKey.controller.isAuthorityVerified(), true);
+      assert.equal(hConnHostKey.stats().heartbeatCalls, 1);
+      assert.equal(hConnHostKey.stats().requestStateCount, 1);
+      hConnHostKey.controller.dispose();
+    });
+  });
+
+  console.log('\n7d. ISS-07A.3 Stale Host-Claim Completion, Deferred Sync Handshake & Terminal Cleanup');
+
+  const EXPECTED_SECTION_7D_TESTS = 7;
+  let section7dCompleted = 0;
+  let suiteCompleted = false;
+  process.once('beforeExit', () => {
+    if (!suiteCompleted) {
+      console.error('FAIL: UX remediation test suite drained event loop before reaching completion summary');
+      process.exit(1);
+    }
+  });
+
+  await checkAsync('Stale attemptHostClaim resolution across disconnect+reconnect never invalidates new reconcile, snapshot, recovery budget, or claimInFlight', async () => {
+    await withFakeClock(async ({ advanceBy, flush, scheduledDelays, pendingCount }) => {
+      // Subcase A: stale connGen=0 claim resolving while connGen=2 reconcileRoomInternal("connected") is in flight
+      const claimGate1 = deferred<HarnessRoom>();
+      const getGate2 = deferred<HarnessRoom>();
+      let getCall = 0;
+      const hInFlight = createHarness({
+        userId: 'user-b',
+        clientId: 'cid-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => claimGate1.promise,
+        onGetRoom: () => {
+          getCall += 1;
+          return getGate2.promise;
+        }
+      });
+
+      const staleClaimP = hInFlight.controller.attemptHostClaim();
+      await flush();
+      // Disconnect (connGen=1) -> reconnect (connGen=2), starting new reconcileRoomInternal('connected')
+      hInFlight.setStatus('reconnecting');
+      hInFlight.controller.handleStatusChange('reconnecting');
+      hInFlight.setStatus('connected');
+      hInFlight.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(getCall, 1);
+      assert.equal(hInFlight.controller.isRecoveryPending(), true);
+
+      // Resolve obsolete connGen=0 claim while connGen=2 reconcile is awaiting getRoom()
+      claimGate1.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await staleClaimP, null);
+      await flush();
+
+      // Must NOT apply obsolete snapshot, register keys, announce host, or abort connGen=2 reconcile
+      assert.equal(hInFlight.controller.getRoom().hostId, 'user-a');
+      assert.equal(hInFlight.controller.getRoom().hostEpoch, 1);
+      assert.equal(hInFlight.controller.isAuthorityVerified(), false);
+      assert.equal(hInFlight.registerKeyCalls.length, 0);
+      assert.equal(hInFlight.stats().notifyCount, 0);
+      assert.equal(hInFlight.controller.isRecoveryPending(), true);
+
+      // New connGen=2 getRoom() still succeeds cleanly without becoming obsolete
+      getGate2.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await hInFlight.controller.reconcileRoom('connected'), true);
+      assert.equal(hInFlight.controller.getRoom().hostId, 'user-b');
+      assert.equal(hInFlight.controller.getRoom().hostEpoch, 2);
+      assert.equal(hInFlight.controller.isAuthorityVerified(), true);
+      assert.equal(hInFlight.controller.isHost(), true);
+      assert.equal(hInFlight.registerKeyCalls.length, 1);
+      assert.equal(hInFlight.stats().notifyCount, 1);
+      assert.equal(hInFlight.stats().heartbeatCalls, 1);
+      assert.equal(hInFlight.stats().requestStateCount, 1);
+      hInFlight.controller.dispose();
+
+      // Subcase B: stale connGen=0 claim resolving while connGen=2 has armed recoveryTimer preserves timer & budget
+      scheduledDelays.length = 0;
+      const claimGateTimer = deferred<HarnessRoom>();
+      let timerGetCall = 0;
+      const hTimer = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1.0,
+        onClaimHost: () => claimGateTimer.promise,
+        onGetRoom: async () => {
+          timerGetCall += 1;
+          if (timerGetCall <= 2) throw new Error('503 transient outage');
+          return { ...mkRoom('user-c', 3), hostSeq: 1, hostPubkey: 'pk-c-3' };
+        }
+      });
+      const timerClaimP = hTimer.controller.attemptHostClaim();
+      hTimer.setStatus('reconnecting');
+      hTimer.controller.handleStatusChange('reconnecting');
+      hTimer.setStatus('connected');
+      hTimer.controller.handleStatusChange('connected');
+      await flush(); // get #1 fails -> schedules 100ms
+      await advanceBy(100); // get #2 fails -> schedules 200ms (budget=2 used)
+      assert.deepEqual(scheduledDelays, [100, 200]);
+      assert.equal(pendingCount(), 1);
+
+      // Resolve old connGen=0 claim while 200ms timer is armed: timer & budget MUST survive untouched
+      claimGateTimer.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await timerClaimP, null);
+      assert.equal(pendingCount(), 1);
+      assert.equal(hTimer.controller.getRoom().hostEpoch, 1);
+      assert.equal(hTimer.controller.isRecoveryPending(), true);
+      assert.deepEqual(scheduledDelays, [100, 200]);
+
+      await advanceBy(200);
+      assert.equal(pendingCount(), 0);
+      assert.equal(hTimer.controller.getRoom().hostId, 'user-c');
+      assert.equal(hTimer.controller.getRoom().hostEpoch, 3);
+      assert.equal(hTimer.controller.isAuthorityVerified(), true);
+      assert.equal(hTimer.stats().heartbeatCalls, 1);
+      assert.equal(hTimer.stats().requestStateCount, 1);
+      hTimer.controller.dispose();
+
+      // Subcase C: late valid claim commits after connGen=2 already reconciled epoch 1 -> triggers fresh reconcile
+      const lateGate = deferred<HarnessRoom>();
+      let lateGetCalls = 0;
+      const hLateCommit = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => lateGate.promise,
+        onGetRoom: async () => {
+          lateGetCalls += 1;
+          if (lateGetCalls === 1) return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+          return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        }
+      });
+      const lateP = hLateCommit.controller.attemptHostClaim();
+      hLateCommit.setStatus('reconnecting');
+      hLateCommit.controller.handleStatusChange('reconnecting');
+      hLateCommit.setStatus('connected');
+      hLateCommit.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(lateGetCalls, 1);
+      assert.equal(hLateCommit.controller.isAuthorityVerified(), true);
+      assert.equal(hLateCommit.controller.isHost(), false);
+
+      // Late server-side claim resolves -> connGen=2 reconciles server state through getRoom(), not obsolete snapshot
+      lateGate.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await lateP, null);
+      await flush();
+      assert.equal(lateGetCalls, 2);
+      assert.equal(hLateCommit.controller.isAuthorityVerified(), true);
+      assert.equal(hLateCommit.controller.isHost(), true);
+      assert.equal(hLateCommit.controller.getRoom().hostEpoch, 2);
+      assert.equal(hLateCommit.registerKeyCalls.length, 1);
+      assert.equal(hLateCommit.stats().notifyCount, 1);
+      hLateCommit.controller.dispose();
+
+      // Subcase D: stale claimGate1 resolving while connGen=2 has a newer active claimInFlight cannot clear or duplicate claimInFlight
+      const oldClaimD = deferred<HarnessRoom>();
+      const newClaimD = deferred<HarnessRoom>();
+      let claimDCalls = 0;
+      const hClaimId = createHarness({
+        userId: 'user-b',
+        clientId: 'cid-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => {
+          claimDCalls += 1;
+          return claimDCalls === 1 ? oldClaimD.promise : newClaimD.promise;
+        },
+        onGetRoom: async () => ({ ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' })
+      });
+      const pOldD = hClaimId.controller.attemptHostClaim();
+      hClaimId.setStatus('reconnecting');
+      hClaimId.controller.handleStatusChange('reconnecting');
+      hClaimId.setStatus('connected');
+      hClaimId.controller.handleStatusChange('connected');
+      await flush();
+      // Satisfy presence -> tick #1 sets hostMissing=1; tick #2 starts connGen=2 claimInFlight (#2) without awaiting newClaimD
+      hClaimId.controller.handlePresenceChange([mkPeer('user-b', 'cid-b', 1000)]);
+      hClaimId.setPeers([mkPeer('user-b', 'cid-b', 1000)]);
+      await hClaimId.controller.tickMonitor();
+      const tickP = hClaimId.controller.tickMonitor();
+      await flush();
+      assert.equal(claimDCalls, 2);
+
+      // Old claim resolves while new claimInFlight (#2) is still pending: neither immediate getRoom nor duplicate claimHost runs
+      oldClaimD.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await pOldD, null);
+      await flush();
+      assert.equal(hClaimId.stats().getRoomCalls, 1);
+      assert.equal(hClaimId.controller.getRoom().hostEpoch, 1);
+
+      const pDedupD = hClaimId.controller.attemptHostClaim();
+      assert.equal(claimDCalls, 2); // new claimInFlight was NOT cleared by old finally block
+
+      newClaimD.resolve({ ...mkRoom('user-b', 3), hostSeq: 0, hostPubkey: null });
+      await Promise.all([tickP, pDedupD]);
+      assert.equal(hClaimId.controller.getRoom().hostEpoch, 3);
+      assert.equal(hClaimId.controller.isHost(), true);
+      hClaimId.controller.dispose();
+    });
+    section7dCompleted += 1;
+  });
+
+  await checkAsync('Late stale claim signals trigger bounded post-settlement convergence across active reconcile, active claim, superseded ops, multiple claims, and disconnect/dispose', async () => {
+    await withFakeClock(async ({ advanceBy, flush, pendingCount }) => {
+      // Case A: stale connGen=0 claim (epoch 2) resolves while connGen=2 reconcile is awaiting heartbeat on epoch 1
+      const staleGateA = deferred<HarnessRoom>();
+      const hbGateA = deferred<void>();
+      let getNumA = 0;
+      let hbNumA = 0;
+      const hA = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => staleGateA.promise,
+        onGetRoom: async () => {
+          getNumA += 1;
+          if (getNumA === 1) return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+          return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        },
+        onHeartbeat: () => {
+          hbNumA += 1;
+          if (hbNumA === 1) return hbGateA.promise;
+          return Promise.resolve();
+        }
+      });
+      const oldClaimA = hA.controller.attemptHostClaim();
+      hA.setStatus('reconnecting');
+      hA.controller.handleStatusChange('reconnecting');
+      hA.setStatus('connected');
+      hA.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(getNumA, 1);
+      assert.equal(hbNumA, 1); // awaiting hbGateA inside finishDeferredConnectSync
+
+      staleGateA.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await oldClaimA, null);
+      await flush();
+      // Must NOT interrupt active epoch-1 reconcile or mutate snapshot yet
+      assert.equal(getNumA, 1);
+      assert.equal(hA.controller.getRoom().hostEpoch, 1);
+      assert.equal(hA.controller.isRecoveryPending(), true);
+
+      // Once heartbeat finishes, post-settlement convergence fetches epoch 2 and verifies host key cleanly
+      hbGateA.resolve();
+      await flush();
+      assert.equal(getNumA, 2);
+      assert.equal(hA.controller.getRoom().hostId, 'user-b');
+      assert.equal(hA.controller.getRoom().hostEpoch, 2);
+      assert.equal(hA.controller.isHost(), true);
+      assert.equal(hA.controller.isAuthorityVerified(), true);
+      assert.equal(hA.stats().requestStateCount, 1);
+      assert.equal(hA.stats().notifyCount, 1);
+      assert.equal(hA.controller.isRecoveryPending(), false);
+      hA.controller.dispose();
+
+      // Case B: stale connGen=0 claim (epoch 2) resolves while connGen=2 claimInFlight rejects 'Current host is still active' -> converges cleanly
+      const oldGateB = deferred<HarnessRoom>();
+      const newGateB = deferred<HarnessRoom>();
+      let cB = 0;
+      let gB = 0;
+      const hB = createHarness({
+        userId: 'user-b',
+        clientId: 'cid-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => {
+          cB += 1;
+          return cB === 1 ? oldGateB.promise : newGateB.promise;
+        },
+        onGetRoom: async () => {
+          gB += 1;
+          if (gB === 1) return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+          return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        }
+      });
+      const oldClaimB = hB.controller.attemptHostClaim();
+      hB.setStatus('reconnecting');
+      hB.controller.handleStatusChange('reconnecting');
+      hB.setStatus('connected');
+      hB.controller.handleStatusChange('connected');
+      await flush();
+      hB.controller.handlePresenceChange([mkPeer('user-b', 'cid-b', 1000)]);
+      hB.setPeers([mkPeer('user-b', 'cid-b', 1000)]);
+      await hB.controller.tickMonitor();
+      const tickPB = hB.controller.tickMonitor(); // starts newGateB
+      await flush();
+      assert.equal(cB, 2);
+
+      // Old claim commits epoch 2 while newGateB is pending
+      oldGateB.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await oldClaimB, null);
+      await flush();
+      assert.equal(gB, 1); // still waiting on newGateB
+
+      // New claim fails 'Current host is still active' (e.g. own heartbeat kept server active): convergence fetches epoch 2!
+      newGateB.reject(new Error('Current host is still active'));
+      await tickPB;
+      await flush();
+      assert.equal(gB, 2);
+      assert.equal(hB.controller.getRoom().hostEpoch, 2);
+      assert.equal(hB.controller.isHost(), true);
+      assert.equal(hB.controller.isAuthorityVerified(), true);
+      hB.controller.dispose();
+
+      // Case C: superseded reconcile taskA settling while taskB is active cannot prematurely flush/clear queued convergence
+      const oldClaimC = deferred<HarnessRoom>();
+      const getAGate = deferred<HarnessRoom>();
+      const getBGate = deferred<HarnessRoom>();
+      let gC = 0;
+      const hC = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => oldClaimC.promise,
+        onGetRoom: () => {
+          gC += 1;
+          if (gC === 1) return getAGate.promise;
+          if (gC === 2) return getBGate.promise;
+          return Promise.resolve({ ...mkRoom('user-c', 2), hostSeq: 1, hostPubkey: 'pk-c-2' });
+        }
+      });
+      const oldClaimCP = hC.controller.attemptHostClaim();
+      hC.setStatus('reconnecting');
+      hC.controller.handleStatusChange('reconnecting');
+      hC.setStatus('connected');
+      hC.controller.handleStatusChange('connected'); // starts taskA (gC=1)
+      await flush();
+      const hostEventP = hC.controller.handleHostEvent(); // supersedes taskA with taskB (gC=2)
+      await flush();
+      assert.equal(gC, 2);
+
+      // Signal stale claim epoch 2 while taskA & taskB are running
+      oldClaimC.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      assert.equal(await oldClaimCP, null);
+
+      // Obsolete taskA resolves stale epoch 1 FIRST -> must NOT trigger extra getRoom while taskB is active
+      getAGate.resolve({ ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' });
+      await flush();
+      assert.equal(gC, 2);
+
+      // TaskB fails/resolves epoch 1 -> post-settlement runs gC=3 and adopts epoch 2 cleanly!
+      getBGate.resolve({ ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' });
+      await hostEventP;
+      await flush();
+      assert.equal(gC, 3);
+      assert.equal(hC.controller.getRoom().hostId, 'user-c');
+      assert.equal(hC.controller.getRoom().hostEpoch, 2);
+      assert.equal(hC.controller.isAuthorityVerified(), true);
+      hC.controller.dispose();
+
+      // Case D: multiple stale claim completions coalesce to highest signaled epoch and run single post-settlement getRoom
+      const gate1 = deferred<HarnessRoom>();
+      const gate2 = deferred<HarnessRoom>();
+      const gate3 = deferred<HarnessRoom>();
+      const hbFinalGate = deferred<void>();
+      let gCoal = 0;
+      let hbCoal = 0;
+      const hCoal = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: (idx) => (idx === 1 ? gate1.promise : idx === 2 ? gate2.promise : gate3.promise),
+        onGetRoom: async () => {
+          gCoal += 1;
+          if (gCoal <= 3) return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+          return { ...mkRoom('user-d', 4), hostSeq: 2, hostPubkey: 'pk-d-4' };
+        },
+        onHeartbeat: () => {
+          hbCoal += 1;
+          return hbCoal === 3 ? hbFinalGate.promise : Promise.resolve();
+        }
+      });
+      const pc1 = hCoal.controller.attemptHostClaim(); // connGen 0
+      hCoal.setStatus('reconnecting');
+      hCoal.controller.handleStatusChange('reconnecting');
+      hCoal.setStatus('connected');
+      hCoal.controller.handleStatusChange('connected'); // connGen 2 -> gCoal=1, hbCoal=1
+      await flush();
+      const pc2 = hCoal.controller.attemptHostClaim(); // connGen 2
+      hCoal.setStatus('reconnecting');
+      hCoal.controller.handleStatusChange('reconnecting');
+      hCoal.setStatus('connected');
+      hCoal.controller.handleStatusChange('connected'); // connGen 4 -> gCoal=2, hbCoal=2
+      await flush();
+      const pc3 = hCoal.controller.attemptHostClaim(); // connGen 4
+      hCoal.setStatus('reconnecting');
+      hCoal.controller.handleStatusChange('reconnecting');
+      hCoal.setStatus('connected');
+      hCoal.controller.handleStatusChange('connected'); // connGen 6 -> gCoal=3, hbCoal=3 (held on hbFinalGate)
+      await flush();
+      assert.equal(gCoal, 3);
+
+      // Signal increasing then smaller epochs (2 -> 4 -> 3) while connGen=6 is awaiting hbFinalGate
+      gate1.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      gate2.resolve({ ...mkRoom('user-c', 4), hostSeq: 0, hostPubkey: null });
+      gate3.resolve({ ...mkRoom('user-b', 3), hostSeq: 0, hostPubkey: null });
+      await Promise.all([pc1, pc2, pc3]);
+      assert.equal(gCoal, 3);
+
+      // Settling hbFinalGate triggers ONE coalesced post-settlement getRoom fetching epoch 4
+      hbFinalGate.resolve();
+      await flush();
+      assert.equal(gCoal, 4);
+      assert.equal(hCoal.controller.getRoom().hostEpoch, 4);
+      assert.equal(hCoal.controller.getRoom().hostId, 'user-d');
+      assert.equal(hCoal.controller.isAuthorityVerified(), true);
+      hCoal.controller.dispose();
+
+      // Case E: disconnect and dispose cancel queued post-settlement convergence cleanly
+      const oldGateE = deferred<HarnessRoom>();
+      const hbGateE = deferred<void>();
+      let gE = 0;
+      const hE = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: () => oldGateE.promise,
+        onGetRoom: async () => {
+          gE += 1;
+          return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+        },
+        onHeartbeat: () => hbGateE.promise
+      });
+      const oldClaimE = hE.controller.attemptHostClaim();
+      hE.setStatus('reconnecting');
+      hE.controller.handleStatusChange('reconnecting');
+      hE.setStatus('connected');
+      hE.controller.handleStatusChange('connected');
+      await flush();
+      oldGateE.resolve({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null });
+      await oldClaimE;
+      // Disconnect before hbGateE resolves -> must cancel queued convergence
+      hE.setStatus('offline');
+      hE.controller.handleStatusChange('offline');
+      hbGateE.resolve();
+      await flush();
+      assert.equal(gE, 1);
+      assert.equal(hE.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      hE.controller.dispose();
+    });
+    section7dCompleted += 1;
+  });
+
+  await checkAsync('Stale attemptHostClaim rejections (claimHost & registerHostPubKey) do not mutate or expire newer connection', async () => {
+    await withFakeClock(async ({ advanceBy, flush, pendingCount }) => {
+      // Case A: stale claimHost() rejects with Room not found or expired after disconnect+reconnect
+      const oldRejectGate = deferred<HarnessRoom>();
+      let cIdx = 0;
+      const hRejClaim = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 400,
+        maxRecoveryAttempts: 3,
+        random: () => 1.0,
+        onClaimHost: () => {
+          cIdx += 1;
+          return oldRejectGate.promise;
+        },
+        onGetRoom: async () => {
+          throw new Error('503 transient reconnect');
+        }
+      });
+      const pRej1 = hRejClaim.controller.attemptHostClaim();
+      hRejClaim.setStatus('reconnecting');
+      hRejClaim.controller.handleStatusChange('reconnecting');
+      hRejClaim.setStatus('connected');
+      hRejClaim.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(pendingCount(), 1);
+
+      oldRejectGate.reject(new Error('Room not found or expired'));
+      assert.equal(await pRej1, null);
+      await flush();
+      assert.equal(hRejClaim.expiredErrors.length, 0);
+      assert.equal(pendingCount(), 1);
+      assert.equal(hRejClaim.controller.isRecoveryPending(), true);
+      hRejClaim.controller.dispose();
+
+      // Case B: stale post-claim registerHostPubKey() rejects with Room not found or expired after disconnect+reconnect
+      const oldRegGate = deferred<HarnessRoom>();
+      let reconnectGet = 0;
+      const hRejReg = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+        onRegisterHostPubKey: (_rid, pubkey, epoch) => {
+          if (reconnectGet === 0) return oldRegGate.promise;
+          return Promise.resolve({ ...mkRoom('user-b', epoch), hostSeq: 0, hostPubkey: pubkey });
+        },
+        onGetRoom: async () => {
+          reconnectGet += 1;
+          return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+        }
+      });
+      const pPostReg = hRejReg.controller.attemptHostClaim();
+      await flush(); // claimHost resolved for epoch 2, now awaiting oldRegGate
+      hRejReg.setStatus('reconnecting');
+      hRejReg.controller.handleStatusChange('reconnecting');
+      hRejReg.setStatus('connected');
+      hRejReg.controller.handleStatusChange('connected');
+      await hRejReg.controller.reconcileRoom('connected');
+      assert.equal(hRejReg.controller.isAuthorityVerified(), true);
+      assert.equal(hRejReg.controller.isHost(), true);
+
+      // Late rejection on connGen=0 registerHostPubKey MUST NOT revoke connGen=2 verified authority or fire expiry
+      oldRegGate.reject(new Error('Room not found or expired'));
+      assert.equal(await pPostReg, null);
+      await flush();
+      assert.equal(hRejReg.controller.isAuthorityVerified(), true);
+      assert.equal(hRejReg.controller.isHost(), true);
+      assert.equal(hRejReg.expiredErrors.length, 0);
+      hRejReg.controller.dispose();
+    });
+    section7dCompleted += 1;
+  });
+
+  await checkAsync('finishDeferredConnectSync preserves pending state request across concurrent host events, reversed completion order, heartbeat rejection, and disconnect/disposal', async () => {
+    await withFakeClock(async ({ flush }) => {
+      // Subcase A: concurrent handleHostEvent during heartbeat completes deferred requestState exactly once (hbGate1 finishes first)
+      const hbGate1 = deferred<void>();
+      const hbGate2 = deferred<void>();
+      let getNum = 0;
+      let hbNum = 0;
+      const hDeferred = createHarness({
+        userId: 'user-c',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onGetRoom: async () => {
+          getNum += 1;
+          if (getNum === 1) return { ...mkRoom('user-b', 2), hostSeq: 2, hostPubkey: 'pk-b-2' };
+          return { ...mkRoom('user-d', 3), hostSeq: 5, hostPubkey: 'pk-d-3' };
+        },
+        onHeartbeat: () => {
+          hbNum += 1;
+          return hbNum === 1 ? hbGate1.promise : hbGate2.promise;
+        }
+      });
+
+      hDeferred.setStatus('connected');
+      hDeferred.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(hbNum, 1);
+      assert.equal(hDeferred.stats().requestStateCount, 0);
+
+      // Superseding host event arrives while reconcile #1 is awaiting heartbeat #1
+      const hostP = hDeferred.controller.handleHostEvent();
+      await flush();
+      assert.equal(getNum, 2);
+      assert.equal(hbNum, 2);
+      assert.equal(hDeferred.stats().requestStateCount, 0);
+
+      // Obsolete heartbeat #1 finishes first -> MUST NOT emit requestState or clear pendingConnectSync
+      hbGate1.resolve();
+      await flush();
+      assert.equal(hDeferred.stats().requestStateCount, 0);
+
+      // Superseding heartbeat #2 finishes -> completes deferred requestState exactly once!
+      hbGate2.resolve();
+      assert.equal(await hostP, true);
+      assert.equal(hDeferred.stats().requestStateCount, 1);
+      assert.equal(hDeferred.controller.getRoom().hostEpoch, 3);
+
+      // Subsequent host event does not re-emit deferred requestState
+      assert.equal(await hDeferred.controller.handleHostEvent(), true);
+      assert.equal(hDeferred.stats().requestStateCount, 1);
+      hDeferred.controller.dispose();
+
+      // Subcase B: reversed completion order (superseding hbGate2 resolves BEFORE obsolete hbGate1 rejects/resolves) -> strictly once!
+      const revHb1 = deferred<void>();
+      const revHb2 = deferred<void>();
+      let revGet = 0;
+      let revHbNum = 0;
+      const hRev = createHarness({
+        userId: 'user-c',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onGetRoom: async () => {
+          revGet += 1;
+          if (revGet === 1) return { ...mkRoom('user-b', 2), hostSeq: 2, hostPubkey: 'pk-b-2' };
+          return { ...mkRoom('user-d', 3), hostSeq: 5, hostPubkey: 'pk-d-3' };
+        },
+        onHeartbeat: () => {
+          revHbNum += 1;
+          return revHbNum === 1 ? revHb1.promise : revHb2.promise;
+        }
+      });
+      hRev.setStatus('connected');
+      hRev.controller.handleStatusChange('connected');
+      await flush();
+      const revHostP = hRev.controller.handleHostEvent();
+      await flush();
+      revHb2.resolve();
+      assert.equal(await revHostP, true);
+      assert.equal(hRev.stats().requestStateCount, 1);
+      revHb1.resolve();
+      await flush();
+      assert.equal(hRev.stats().requestStateCount, 1);
+      hRev.controller.dispose();
+
+      // Subcase C: heartbeat rejection mid-handoff (both obsolete reject and active reject) still dispatches exactly once
+      const errHb1 = deferred<void>();
+      let errHbCalls = 0;
+      let errGetCalls = 0;
+      const hHbErr = createHarness({
+        userId: 'user-c',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onGetRoom: async () => {
+          errGetCalls += 1;
+          return { ...mkRoom('user-b', 1 + errGetCalls), hostSeq: 1, hostPubkey: `pk-${errGetCalls}` };
+        },
+        onHeartbeat: () => {
+          errHbCalls += 1;
+          if (errHbCalls === 1) return errHb1.promise;
+          return Promise.reject(new Error('heartbeat HTTP 503 non-fatal'));
+        }
+      });
+      hHbErr.setStatus('connected');
+      hHbErr.controller.handleStatusChange('connected');
+      await flush();
+      const hostErrP = hHbErr.controller.handleHostEvent();
+      await flush();
+      errHb1.reject(new Error('old heartbeat failed'));
+      await flush();
+      assert.equal(await hostErrP, true);
+      assert.equal(hHbErr.controller.isAuthorityVerified(), true);
+      assert.equal(hHbErr.stats().requestStateCount, 1);
+      hHbErr.controller.dispose();
+
+      // Subcase D: disconnect and dispose mid-heartbeat both suppress onRequestState
+      const hbDiscGate = deferred<void>();
+      const hDiscHb = createHarness({
+        userId: 'user-c',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onGetRoom: async () => ({ ...mkRoom('user-b', 2), hostSeq: 2, hostPubkey: 'pk-b-2' }),
+        onHeartbeat: () => hbDiscGate.promise
+      });
+      hDiscHb.setStatus('connected');
+      hDiscHb.controller.handleStatusChange('connected');
+      await flush();
+      hDiscHb.setStatus('reconnecting');
+      hDiscHb.controller.handleStatusChange('reconnecting');
+      hbDiscGate.resolve();
+      await flush();
+      assert.equal(hDiscHb.stats().requestStateCount, 0);
+      hDiscHb.controller.dispose();
+
+      const hbDispGate = deferred<void>();
+      const hDispHb = createHarness({
+        userId: 'user-c',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onGetRoom: async () => ({ ...mkRoom('user-b', 2), hostSeq: 2, hostPubkey: 'pk-b-2' }),
+        onHeartbeat: () => hbDispGate.promise
+      });
+      hDispHb.setStatus('connected');
+      hDispHb.controller.handleStatusChange('connected');
+      await flush();
+      hDispHb.controller.dispose();
+      hbDispGate.resolve();
+      await flush();
+      assert.equal(hDispHb.stats().requestStateCount, 0);
+    });
+    section7dCompleted += 1;
+  });
+
+  await checkAsync('Terminal claim errors (expired and permanent_auth) fail closed, clear pendingConnectSync, and emit zero retries', async () => {
+    await withFakeClock(async ({ advanceBy, flush, pendingCount }) => {
+      // Case A: post-claim registerHostPubKey fails with expired while pendingConnectSync was armed
+      let postExpGet = 0;
+      const hPostExp = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 50,
+        maxRecoveryAttempts: 3,
+        onGetRoom: async () => {
+          postExpGet += 1;
+          if (postExpGet === 1) return Promise.reject(new Error('503 transient'));
+          return { ...mkRoom('user-c', 2), hostSeq: 0, hostPubkey: 'pk-c-2' };
+        },
+        onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+        onRegisterHostPubKey: async () => {
+          throw new Error('Room not found or expired');
+        }
+      });
+      hPostExp.setStatus('connected');
+      hPostExp.controller.handleStatusChange('connected'); // arms pendingConnectSync & 50ms retry
+      await flush();
+      assert.equal(pendingCount(), 1);
+      await hPostExp.controller.attemptHostClaim();
+      assert.equal(hPostExp.controller.isAuthorityVerified(), false);
+      assert.equal(hPostExp.controller.isHost(), false);
+      assert.equal(hPostExp.controller.canControl(), false);
+      assert.equal(hPostExp.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      assert.deepEqual(hPostExp.expiredErrors, ['This room has expired.']);
+      await advanceBy(5_000);
+      assert.equal(postExpGet, 1);
+
+      // Follow-up host event reconciles valid epoch 2 cleanly and confirms stale pendingConnectSync was cleared
+      assert.equal(await hPostExp.controller.handleHostEvent(), true);
+      assert.equal(hPostExp.stats().requestStateCount, 0);
+      hPostExp.controller.dispose();
+
+      // Case B: direct claimHost() rejection with permanent_auth ('Not a member of this room') clears authority & pendingConnectSync without onRoomExpired
+      let authGet = 0;
+      const hPermClaim = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 50,
+        onGetRoom: async () => {
+          authGet += 1;
+          if (authGet === 1) return Promise.reject(new Error('503 transient'));
+          return { ...mkRoom('user-c', 2), hostSeq: 0, hostPubkey: 'pk-c-2' };
+        },
+        onClaimHost: async () => {
+          throw Object.assign(new Error('Not a member of this room'), { status: 403 });
+        }
+      });
+      hPermClaim.setStatus('connected');
+      hPermClaim.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(pendingCount(), 1);
+      await hPermClaim.controller.attemptHostClaim();
+      assert.equal(hPermClaim.controller.isAuthorityVerified(), false);
+      assert.equal(hPermClaim.controller.canControl(), false);
+      assert.equal(pendingCount(), 0);
+      assert.equal(hPermClaim.expiredErrors.length, 0);
+      await advanceBy(5_000);
+      assert.equal(authGet, 1);
+      // Follow-up host event must NOT emit stale deferred requestState
+      assert.equal(await hPermClaim.controller.handleHostEvent(), true);
+      assert.equal(hPermClaim.stats().requestStateCount, 0);
+      hPermClaim.controller.dispose();
+
+      // Case C: post-claim registerHostPubKey permanent_auth (403) also clears pendingConnectSync without expiry callback
+      let postAuthGet = 0;
+      const hPostAuth = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 50,
+        onGetRoom: async () => {
+          postAuthGet += 1;
+          if (postAuthGet === 1) return Promise.reject(new Error('503 transient'));
+          return { ...mkRoom('user-c', 2), hostSeq: 0, hostPubkey: 'pk-c-2' };
+        },
+        onClaimHost: async () => ({ ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null }),
+        onRegisterHostPubKey: async () => {
+          throw Object.assign(new Error('JWT expired'), { status: 401 });
+        }
+      });
+      hPostAuth.setStatus('connected');
+      hPostAuth.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(pendingCount(), 1);
+      await hPostAuth.controller.attemptHostClaim();
+      assert.equal(hPostAuth.controller.isAuthorityVerified(), false);
+      assert.equal(pendingCount(), 0);
+      assert.equal(hPostAuth.expiredErrors.length, 0);
+      assert.equal(await hPostAuth.controller.handleHostEvent(), true);
+      assert.equal(hPostAuth.stats().requestStateCount, 0);
+      hPostAuth.controller.dispose();
+
+      // Case D: non-terminal 'Current host is still active' leaves verified guest authority intact
+      const hStillActive = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        onClaimHost: async () => {
+          throw new Error('Current host is still active');
+        }
+      });
+      await hStillActive.controller.attemptHostClaim();
+      assert.equal(hStillActive.controller.isAuthorityVerified(), true);
+      assert.equal(hStillActive.expiredErrors.length, 0);
+      assert.equal(pendingCount(), 0);
+      hStillActive.controller.dispose();
+    });
+    section7dCompleted += 1;
+  });
+
+  await checkAsync('Reconcile-mode final-retry ownership_mismatch performs one bounded read-only probe and adopts silent competing host', async () => {
+    await withFakeClock(async ({ advanceBy, flush, scheduledDelays, pendingCount }) => {
+      // Subcase A: silent competing claim (user-c epoch 3) caught by final read-only probe
+      let gSilent = 0;
+      let rSilent = 0;
+      const hSilent = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: 'pk-b-2', hostOnly: true },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1.0,
+        onGetRoom: async () => {
+          gSilent += 1;
+          if (gSilent <= 4) throw new Error('503 transient getRoom outage');
+          if (gSilent === 5) return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null, hostOnly: true };
+          return { ...mkRoom('user-c', 3), hostSeq: 4, hostPubkey: 'pk-c-3', hostOnly: true };
+        },
+        onRegisterHostPubKey: async () => {
+          rSilent += 1;
+          throw new Error('Only the current host can register a host key');
+        }
+      });
+      hSilent.setStatus('connected');
+      hSilent.controller.handleStatusChange('connected');
+      await flush();
+      await advanceBy(100 + 200 + 400);
+      assert.equal(gSilent, 4);
+      assert.equal(rSilent, 0);
+      await advanceBy(800);
+      assert.deepEqual(scheduledDelays, [100, 200, 400, 800]);
+      assert.equal(gSilent, 6);
+      assert.equal(rSilent, 1); // single registerHostPubKey failure on retry #4; zero extra registration attempts
+      assert.equal(hSilent.controller.getRoom().hostId, 'user-c');
+      assert.equal(hSilent.controller.getRoom().hostEpoch, 3);
+      assert.equal(hSilent.controller.isAuthorityVerified(), true);
+      assert.equal(hSilent.controller.isHost(), false);
+      assert.equal(hSilent.controller.canControl(), false);
+      assert.equal(hSilent.stats().notifyCount, 0);
+      assert.equal(hSilent.stats().requestStateCount, 1);
+      assert.equal(hSilent.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      hSilent.controller.dispose();
+
+      // Subcase B: self advanced to higher epoch (epoch 3) on final probe -> adopts epoch fail-closed without calling registerHostPubKey or looping
+      let gSelfAdv = 0;
+      let rSelfAdv = 0;
+      const hSelfAdv = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1.0,
+        onGetRoom: async () => {
+          gSelfAdv += 1;
+          if (gSelfAdv <= 5) return { ...mkRoom('user-b', 2), hostSeq: 0, hostPubkey: null };
+          return { ...mkRoom('user-b', 3), hostSeq: 0, hostPubkey: null };
+        },
+        onRegisterHostPubKey: async () => {
+          rSelfAdv += 1;
+          throw new Error('Stale host epoch; key registration rejected');
+        }
+      });
+      hSelfAdv.setStatus('connected');
+      hSelfAdv.controller.handleStatusChange('connected');
+      await flush();
+      await advanceBy(100 + 200 + 400 + 800);
+      assert.equal(gSelfAdv, 6);
+      assert.equal(rSelfAdv, 5);
+      assert.equal(hSelfAdv.controller.getRoom().hostEpoch, 3);
+      assert.equal(hSelfAdv.controller.isAuthorityVerified(), false);
+      assert.equal(hSelfAdv.controller.isHost(), false);
+      assert.equal(hSelfAdv.controller.isRecoveryPending(), false);
+      await advanceBy(10_000);
+      assert.equal(gSelfAdv, 6);
+      assert.equal(rSelfAdv, 5);
+      hSelfAdv.controller.dispose();
+    });
+    section7dCompleted += 1;
+  });
+
+  await checkAsync('Stale lower-epoch getRoom read never adopts stale state and recovers or terminates pendingConnectSync cleanly', async () => {
+    await withFakeClock(async ({ advanceBy, flush, scheduledDelays, pendingCount }) => {
+      // Subcase A: stale epoch 1 read during reconnect retries and converges cleanly once fresh epoch 3 arrives
+      let gLag = 0;
+      const hLag = createHarness({
+        userId: 'user-b',
+        initialStatus: 'connected',
+        initialRoom: { ...mkRoom('user-c', 2), hostSeq: 1, hostPubkey: 'pk-c-2' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1.0,
+        onGetRoom: async () => {
+          gLag += 1;
+          if (gLag === 1) return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+          return { ...mkRoom('user-d', 3), hostSeq: 2, hostPubkey: 'pk-d-3' };
+        }
+      });
+      hLag.controller.handleStatusChange('connected');
+      hLag.setStatus('reconnecting');
+      hLag.controller.handleStatusChange('reconnecting');
+      hLag.setStatus('connected');
+      hLag.controller.handleStatusChange('connected');
+      await flush();
+      assert.equal(gLag, 1);
+      assert.equal(hLag.controller.getRoom().hostEpoch, 2); // never regressed to epoch 1
+      assert.equal(hLag.controller.getRoom().hostId, 'user-c');
+      assert.equal(hLag.controller.isAuthorityVerified(), false);
+      assert.equal(hLag.controller.isRecoveryPending(), true);
+      assert.equal(pendingCount(), 1);
+
+      await advanceBy(100);
+      assert.equal(gLag, 2);
+      assert.equal(hLag.controller.getRoom().hostEpoch, 3);
+      assert.equal(hLag.controller.getRoom().hostId, 'user-d');
+      assert.equal(hLag.controller.isAuthorityVerified(), true);
+      assert.equal(hLag.stats().requestStateCount, 1);
+      assert.equal(pendingCount(), 0);
+      hLag.controller.dispose();
+
+      // Subcase B: persistent stale epoch 1 reads exhaust cleanly and terminate pendingConnectSync
+      scheduledDelays.length = 0;
+      let gPersist = 0;
+      const hPersist = createHarness({
+        userId: 'user-b',
+        initialStatus: 'reconnecting',
+        initialRoom: { ...mkRoom('user-c', 2), hostSeq: 1, hostPubkey: 'pk-c-2' },
+        retryDelayMs: 100,
+        maxRetryDelayMs: 800,
+        maxRecoveryAttempts: 4,
+        random: () => 1.0,
+        onGetRoom: async () => {
+          gPersist += 1;
+          if (gPersist <= 5) return { ...mkRoom('user-a', 1), hostSeq: 0, hostPubkey: 'pk-a-1' };
+          return { ...mkRoom('user-c', 2), hostSeq: 1, hostPubkey: 'pk-c-2' };
+        }
+      });
+      hPersist.setStatus('connected');
+      hPersist.controller.handleStatusChange('connected');
+      await flush();
+      await advanceBy(100 + 200 + 400 + 800);
+      assert.deepEqual(scheduledDelays, [100, 200, 400, 800]);
+      assert.equal(gPersist, 5);
+      assert.equal(hPersist.controller.isRecoveryPending(), false);
+      assert.equal(pendingCount(), 0);
+      assert.equal(hPersist.controller.isAuthorityVerified(), false);
+      // Later external host event reconciles epoch 2 cleanly and confirms stale pendingConnectSync was cleared
+      assert.equal(await hPersist.controller.handleHostEvent(), true);
+      assert.equal(hPersist.stats().requestStateCount, 0);
+      hPersist.controller.dispose();
+    });
+    section7dCompleted += 1;
+  });
+
+  check('Section 7d completed all regression checks', () => {
+    assert.equal(section7dCompleted, EXPECTED_SECTION_7D_TESTS);
+  });
+
+  suiteCompleted = true;
   console.log(`\n--- UX REMEDIATION TEST SUMMARY: ${failed === 0 ? 'ALL PASSED' : failed + ' FAILED'} ---`);
   process.exit(failed ? 1 : 0);
 }
