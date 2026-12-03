@@ -486,13 +486,13 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
       cancelRecovery({ resetEpisode: true });
     }
 
+    const canVerify = verified && deps.getStatus() === 'connected';
+    setAuthorityVerified(canVerify);
+
     deps.onRoomUpdated(room);
     if (typeof room.hostOnly === 'boolean') {
       deps.onHostOnlyUpdated(room.hostOnly);
     }
-
-    const canVerify = verified && deps.getStatus() === 'connected';
-    setAuthorityVerified(canVerify);
     return true;
   };
 
@@ -1257,6 +1257,133 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
   };
 }
 
+export interface ResolveAuthoritativeHostClientParams {
+  peers: Peer[];
+  hostId: string | null | undefined;
+  authorityVerified: boolean;
+  currentUserId?: string;
+  myClientId?: string;
+}
+
+export type HostClientResolutionReason =
+  | 'resolved'
+  | 'unverified-authority'
+  | 'missing-host-id'
+  | 'invalid-peers'
+  | 'inconsistent-presence'
+  | 'malformed-host-presence'
+  | 'host-not-present'
+  | 'ambiguous-host-presence';
+
+export interface AuthoritativeHostClientResolution {
+  clientId: string | null;
+  reason: HostClientResolutionReason;
+  candidateCount: number;
+}
+
+function isValidJoinedAt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function compareCodeUnitsDesc(a: string, b: string): number {
+  if (a === b) return 0;
+  return b < a ? -1 : 1;
+}
+
+/**
+ * Resolve the single authoritative host clientId from Presence without trusting ascending
+ * host-takeover sort order. Selects the newest host Presence entry (or deterministic tiebreak)
+ * and fails closed whenever authority or Presence is unverified, missing, malformed, or ambiguous.
+ */
+export function resolveAuthoritativeHostClientId(
+  params: ResolveAuthoritativeHostClientParams
+): AuthoritativeHostClientResolution {
+  if (!params.authorityVerified) {
+    return { clientId: null, reason: 'unverified-authority', candidateCount: 0 };
+  }
+  const hostId = typeof params.hostId === 'string' ? params.hostId.trim() : '';
+  if (!hostId) {
+    return { clientId: null, reason: 'missing-host-id', candidateCount: 0 };
+  }
+  if (!Array.isArray(params.peers)) {
+    return { clientId: null, reason: 'invalid-peers', candidateCount: 0 };
+  }
+
+  const seenClientUsers = new Map<string, string>();
+  const hostCandidatesByClientId = new Map<string, Peer>();
+
+  for (const peer of params.peers) {
+    if (!peer || typeof peer !== 'object') {
+      return { clientId: null, reason: 'inconsistent-presence', candidateCount: 0 };
+    }
+    const peerUserId = typeof peer.userId === 'string' ? peer.userId.trim() : '';
+    const peerClientId = typeof peer.clientId === 'string' ? peer.clientId.trim() : '';
+
+    if (peerClientId) {
+      if (!peerUserId) {
+        return { clientId: null, reason: 'inconsistent-presence', candidateCount: 0 };
+      }
+      const prevUser = seenClientUsers.get(peerClientId);
+      if (prevUser !== undefined && prevUser !== peerUserId) {
+        return { clientId: null, reason: 'inconsistent-presence', candidateCount: 0 };
+      }
+      seenClientUsers.set(peerClientId, peerUserId);
+
+      if (
+        params.myClientId &&
+        params.currentUserId &&
+        peerClientId === params.myClientId &&
+        peerUserId !== params.currentUserId
+      ) {
+        return { clientId: null, reason: 'inconsistent-presence', candidateCount: 0 };
+      }
+    }
+
+    if (peerUserId === hostId) {
+      if (!peerClientId || peerClientId !== peer.clientId) {
+        return { clientId: null, reason: 'malformed-host-presence', candidateCount: 0 };
+      }
+      if (peer.joinedAt !== undefined && !isValidJoinedAt(peer.joinedAt)) {
+        return { clientId: null, reason: 'malformed-host-presence', candidateCount: 0 };
+      }
+      const existing = hostCandidatesByClientId.get(peerClientId);
+      if (!existing) {
+        hostCandidatesByClientId.set(peerClientId, peer);
+      } else {
+        // Deduplicate repeated clientId entries deterministically
+        const existingValid = isValidJoinedAt(existing.joinedAt);
+        const nextValid = isValidJoinedAt(peer.joinedAt);
+        if (!existingValid && nextValid) {
+          hostCandidatesByClientId.set(peerClientId, peer);
+        } else if (existingValid && nextValid && peer.joinedAt > existing.joinedAt) {
+          hostCandidatesByClientId.set(peerClientId, peer);
+        }
+      }
+    }
+  }
+
+  const candidates = [...hostCandidatesByClientId.values()];
+  if (candidates.length === 0) {
+    return { clientId: null, reason: 'host-not-present', candidateCount: 0 };
+  }
+
+  if (candidates.length === 1) {
+    return { clientId: candidates[0].clientId, reason: 'resolved', candidateCount: 1 };
+  }
+
+  // Multiple host tabs/rejoin entries: fail closed unless every candidate has a valid timestamp.
+  if (candidates.some((c) => !isValidJoinedAt(c.joinedAt))) {
+    return { clientId: null, reason: 'ambiguous-host-presence', candidateCount: candidates.length };
+  }
+
+  candidates.sort((a, b) => {
+    if (b.joinedAt !== a.joinedAt) return b.joinedAt - a.joinedAt;
+    return compareCodeUnitsDesc(a.clientId, b.clientId);
+  });
+
+  return { clientId: candidates[0].clientId, reason: 'resolved', candidateCount: candidates.length };
+}
+
 export interface WireRoomSessionParams {
   roomId: string;
   userId: string;
@@ -1328,6 +1455,7 @@ export function wireRoomSessionRuntime(params: WireRoomSessionParams): {
   const recordHistoryFn = params.recordHistory ?? addHistory;
 
   let sync!: SyncService;
+  let media: MediaManager | undefined;
   const authority = createRoomAuthorityController({
     roomId,
     userId,
@@ -1350,6 +1478,7 @@ export function wireRoomSessionRuntime(params: WireRoomSessionParams): {
       if (isDisposed()) return;
       roomRef.current = r;
       params.onRoomUpdated(r);
+      media?.handleAuthorityUpdate?.();
     },
     onHostOnlyUpdated: (v) => {
       if (isDisposed()) return;
@@ -1357,7 +1486,9 @@ export function wireRoomSessionRuntime(params: WireRoomSessionParams): {
       params.onHostOnlyUpdated(v);
     },
     onAuthorityChange: (verified) => {
-      if (!isDisposed()) params.onAuthorityChange(verified);
+      if (isDisposed()) return;
+      params.onAuthorityChange(verified);
+      media?.handleAuthorityUpdate?.();
     },
     onRequestState: () => sync.requestState(),
     onNotifyHostChanged: () => transport.send('host', {}),
@@ -1428,19 +1559,25 @@ export function wireRoomSessionRuntime(params: WireRoomSessionParams): {
     onStatus: params.onSyncStatusUpdated
   });
 
-  const getHostClientId = () => {
-    const hostUserId = authority.getRoom()?.hostId;
-    if (!hostUserId) return null;
-    return peersRef.current.find((p) => p.userId === hostUserId)?.clientId ?? null;
-  };
-  const media = params.media ?? new MediaManager(transport, iceConfig(), getHostClientId);
+  const getHostClientId = () =>
+    resolveAuthoritativeHostClientId({
+      peers: peersRef.current,
+      hostId: authority.getRoom()?.hostId,
+      authorityVerified: authority.isAuthorityVerified(),
+      currentUserId: userId,
+      myClientId: transport.clientId
+    }).clientId;
+  media = params.media ?? new MediaManager(transport, iceConfig(), getHostClientId);
+  if (params.media) {
+    media.setHostResolver?.(getHostClientId);
+  }
 
   const offs = [
     transport.onPresence((list) => {
       peersRef.current = list;
       params.onPeersUpdated(list);
-      media.setPeers(list.filter((p) => p.clientId !== transport.clientId).map((p) => p.clientId));
       authority.handlePresenceChange(list);
+      media?.setPeers(list.filter((p) => p.clientId !== transport.clientId).map((p) => p.clientId));
     }),
     transport.onStatus((s) => {
       params.onStatusUpdated(s);

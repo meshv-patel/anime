@@ -1,4 +1,12 @@
 import type { Transport } from '../realtime/transport';
+import type { ConnStatus } from '../lib/types';
+
+export interface MediaManagerOptions {
+  disconnectGraceMs?: number;
+  maxRecoveryAttempts?: number;
+  recoverRequestCooldownMs?: number;
+  now?: () => number;
+}
 
 export type MediaKind = 'mic' | 'cam' | 'screen';
 export interface RemoteMedia { mic?: MediaStream; cam?: MediaStream; screen?: MediaStream }
@@ -215,6 +223,19 @@ interface PeerState {
   retiredSsrcs: Set<number>;
   retiredMediaTypes: Set<'audio' | 'video'>;
   ssrcTrackMap: Map<number, { trackId?: string; mediaKind?: MediaKind; mediaType: 'audio' | 'video' }>;
+  generation: number;
+  disconnectTimer: ReturnType<typeof setTimeout> | null;
+  recoveryAttempts: number;
+  recoveryPromise: Promise<void> | null;
+  recoveryEpoch: number | null;
+  stage1PendingEpoch: number | null;
+  initialOfferPendingEpoch: number | null;
+  needsInitialOffer: boolean;
+  initialOfferInterrupts: number;
+  lastOfferOutcome: 'sent' | 'collision' | 'aborted' | 'failed' | null;
+  lastOfferEpoch: number | null;
+  makingOfferDepth: number;
+  remoteOfferEpoch: number;
 }
 
 export interface RtpSampleRecord {
@@ -702,27 +723,67 @@ export class MediaManager {
   private screenAudioEvents: Array<{ timestamp: number; type: string; detail?: string }> = [];
   private screenDisplaySurface?: string;
   private audioTrackListeners = new Map<MediaStreamTrack, { ended: () => void; mute: () => void; unmute: () => void }>();
+  private rawAnnounced = new Map<string, Record<string, MediaKind>>(); // peer -> streamId -> kind (before host gate)
   private announced = new Map<string, Record<string, MediaKind>>(); // peer -> streamId -> kind
   private orphans = new Map<string, MediaStream>();                  // `${peer}:${streamId}` -> stream, awaiting `mm`
   private pcs = new Map<string, PeerState>();
   private rtpSamples = new Map<string, RtpSampleRecord>();
   private inFlightStats = new Map<string, Promise<any>>();
+  private recoverRequestTimestamps = new Map<string, { at: number; epoch: number }>();
+  private pendingRecoverSignals = new Map<string, { seq: number; resetPeer: boolean; epoch: number }>();
+  private recoverSignalSeq = 0;
   private peerIds: string[] = [];
   private listeners = new Set<() => void>();
   private offs: Array<() => void> = [];
+  private lastTransportStatus: ConnStatus;
+  private hasBeenConnected: boolean;
+  private lastKnownHostClientId: string | null = null;
+  private transportEpoch = 0;
+  private pcGenSeq = 0;
+  private disposed = false;
+  private readonly disconnectGraceMs: number;
+  private readonly maxRecoveryAttempts: number;
+  private readonly recoverRequestCooldownMs: number;
+  private readonly now: () => number;
   version = 0;
 
   constructor(
     private t: Transport,
     private cfg: RTCConfiguration,
-    private getHostClientId?: () => string | null
+    private getHostClientId?: () => string | null,
+    opts?: MediaManagerOptions
   ) {
+    this.disconnectGraceMs = opts?.disconnectGraceMs ?? 4000;
+    this.maxRecoveryAttempts = opts?.maxRecoveryAttempts ?? 2;
+    this.recoverRequestCooldownMs = opts?.recoverRequestCooldownMs ?? 750;
+    this.now = opts?.now ?? (() => Date.now());
+    this.lastTransportStatus = t.status;
+    this.hasBeenConnected = t.status === 'connected';
+    this.lastKnownHostClientId = this.resolveHostClientId() ?? null;
+
     this.offs.push(t.on('rtc', (d, from) => void this.onSignal(from, d)));
     this.offs.push(t.on('mm', (d, from) => this.onAnnounce(from, d)));
+    if (typeof t.onStatus === 'function') {
+      this.offs.push(t.onStatus((s) => this.handleTransportStatus(s)));
+    }
   }
 
   setHostResolver(resolver: () => string | null) {
     this.getHostClientId = resolver;
+    this.lastKnownHostClientId = this.resolveHostClientId() ?? null;
+    this.handleAuthorityUpdate();
+  }
+
+  private resolveHostClientId(): string | null | undefined {
+    if (!this.getHostClientId) return undefined;
+    const id = this.getHostClientId();
+    return typeof id === 'string' && id.trim().length > 0 ? id : null;
+  }
+
+  private isAuthorizedHostForScreen(clientId: string): boolean {
+    const hostClientId = this.resolveHostClientId();
+    if (hostClientId === undefined) return true;
+    return hostClientId !== null && clientId === hostClientId;
   }
 
   subscribe(cb: () => void) { this.listeners.add(cb); return () => { this.listeners.delete(cb); }; }
@@ -756,10 +817,9 @@ export class MediaManager {
 
   /** Who is sharing a screen right now (clientId), based on announcements and host authorization. */
   remoteSharer(): string | null {
-    const hostClientId = this.getHostClientId ? this.getHostClientId() : null;
     for (const [id, map] of this.announced) {
-      if (Object.values(map).includes('screen')) {
-        if (!hostClientId || id === hostClientId) return id;
+      if (Object.values(map).includes('screen') && this.isAuthorizedHostForScreen(id)) {
+        return id;
       }
     }
     return null;
@@ -833,7 +893,7 @@ export class MediaManager {
     if (remoteId) {
       const rem = this.remote.get(remoteId)?.screen;
       const pc = this.pcs.get(remoteId)?.pc;
-      if (pc && pc.connectionState === 'failed') {
+      if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
         return {
           state: 'failed',
           sharerId: remoteId,
@@ -857,14 +917,16 @@ export class MediaManager {
         } else if (hasAudio) {
           remStatus = 'active';
         }
+        const pcConnected = !pc || pc.connectionState === 'connected';
+        const interrupted = pc && pc.connectionState === 'disconnected';
         return {
           state: 'sharing',
           sharerId: remoteId,
           isLocal: false,
           hasAudio,
           audioStatus: remStatus,
-          transmissionState: hasAudio ? 'transmitting' : 'none',
-          warning: null
+          transmissionState: !hasAudio ? 'none' : pcConnected ? 'transmitting' : 'connecting',
+          warning: interrupted ? 'WebRTC connection interrupted, attempting recovery.' : null
         };
       }
       return {
@@ -941,23 +1003,70 @@ export class MediaManager {
   }
 
   setPeers(ids: string[]) {
+    if (this.disposed) return;
     const prev = new Set(this.peerIds);
-    this.peerIds = ids;
-    const allKnown = new Set([...this.pcs.keys(), ...this.remote.keys(), ...this.announced.keys()]);
+    this.peerIds = [...ids];
+    const allKnown = new Set([
+      ...this.pcs.keys(),
+      ...this.remote.keys(),
+      ...this.announced.keys(),
+      ...this.rawAnnounced.keys()
+    ]);
     for (const id of allKnown) if (!ids.includes(id)) this.dropPeer(id);
+    this.reconcileAnnouncedStreams();
     const fresh = ids.filter((id) => !prev.has(id));
-    if (fresh.length && Object.keys(this.local).length) {
+    if (fresh.length && this.hasHealthyLocalMedia()) {
       this.announce();
-      for (const id of fresh) for (const k of Object.keys(this.local) as MediaKind[]) this.addTo(id, k, this.local[k]!);
+      for (const id of fresh) {
+        for (const k of Object.keys(this.local) as MediaKind[]) {
+          const stream = this.local[k];
+          if (!stream) continue;
+          if (k === 'screen' && !this.isAuthorizedHostForScreen(this.t.clientId)) continue;
+          this.addTo(id, k, stream, true);
+        }
+      }
     }
+    this.lastKnownHostClientId = this.resolveHostClientId() ?? null;
     this.notify();
+  }
+
+  /** Reconcile announcements and recovery when room authority or resolved host changes. */
+  handleAuthorityUpdate() {
+    if (this.disposed) return;
+    const nextHostId = this.resolveHostClientId() ?? null;
+    const hostChanged = nextHostId !== this.lastKnownHostClientId;
+    this.lastKnownHostClientId = nextHostId;
+    const announcementsChanged = this.reconcileAnnouncedStreams();
+
+    if (this.t.status === 'connected') {
+      if (this.hasHealthyLocalMedia() && (!this.isLocal('screen') || this.isAuthorizedHostForScreen(this.t.clientId))) {
+        this.announce();
+        for (const id of this.peerIds) {
+          this.ensureLocalTracksOnPeer(id);
+        }
+      }
+      if (hostChanged && nextHostId && this.peerIds.includes(nextHostId) && this.isMissingRemoteScreenFrom(nextHostId)) {
+        const st = this.pcs.get(nextHostId);
+        if (!st) {
+          this.requestOfferFromPeer(nextHostId, false);
+        } else if (!this.isPeerHealthy(st)) {
+          void this.recoverPeer(nextHostId, 'authority-update');
+        } else {
+          this.requestOfferFromPeer(nextHostId, false);
+        }
+      }
+    }
+
+    if (hostChanged || announcementsChanged) {
+      this.notify();
+    }
   }
 
   async start(kind: MediaKind) {
     if (this.local[kind]) return;
     if (kind === 'screen' && this.getHostClientId) {
-      const hostId = this.getHostClientId();
-      if (hostId && hostId !== this.t.clientId) {
+      const hostId = this.resolveHostClientId();
+      if (!hostId || hostId !== this.t.clientId) {
         throw new MediaError('denied', 'Only the room host can share screen in this room.');
       }
     }
@@ -1016,6 +1125,10 @@ export class MediaManager {
         const videoTracks = stream.getVideoTracks();
         if (videoTracks.length === 0) {
           throw new MediaError('other', 'No video track was captured from the display.');
+        }
+        if (this.disposed) {
+          stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
+          throw new MediaError('other', 'Media session is closed.');
         }
 
         const videoTrack = videoTracks[0];
@@ -1085,6 +1198,10 @@ export class MediaManager {
         stream = await navigator.mediaDevices.getUserMedia(kind === 'mic'
           ? { audio: { echoCancellation: true, noiseSuppression: true } }
           : { video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } } });
+        if (this.disposed) {
+          stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* ignore */ } });
+          throw new MediaError('other', 'Media session is closed.');
+        }
       }
       this.lastError = null;
     } catch (e) {
@@ -1204,35 +1321,600 @@ export class MediaManager {
   }
 
   closeAll() {
+    this.disposed = true;
+    this.transportEpoch++;
     (Object.keys(this.local) as MediaKind[]).forEach((k) => this.stop(k));
     for (const id of [...this.pcs.keys()]) this.dropPeer(id);
     this.offs.forEach((o) => o()); this.offs = [];
-    this.remote.clear(); this.announced.clear(); this.orphans.clear();
+    this.remote.clear(); this.announced.clear(); this.rawAnnounced.clear(); this.orphans.clear();
     this.rtpSamples.clear();
     this.inFlightStats.clear();
+    this.recoverRequestTimestamps.clear();
+    this.pendingRecoverSignals.clear();
+    this.listeners.clear();
   }
 
   // ── internals ──
-  private announce() {
-    const streams: Record<string, MediaKind> = {};
-    for (const [k, s] of Object.entries(this.local)) streams[s!.id] = k as MediaKind;
-    this.t.send('mm', { streams });
+  private hasHealthyLocalMedia(): boolean {
+    for (const [k, stream] of Object.entries(this.local) as Array<[MediaKind, MediaStream | undefined]>) {
+      if (!stream) continue;
+      if (k === 'screen' && !this.isAuthorizedHostForScreen(this.t.clientId)) continue;
+      if (stream.getTracks().some((t) => t.readyState !== 'ended')) return true;
+    }
+    return false;
   }
-  private onAnnounce(from: string, d: any) {
-    if (!d || typeof d.streams !== 'object' || d.streams === null) return;
-    const hostClientId = this.getHostClientId ? this.getHostClientId() : null;
-    const map: Record<string, MediaKind> = {};
-    for (const [id, k] of Object.entries(d.streams)) {
-      if (k === 'mic' || k === 'cam') {
-        map[id.slice(0, 80)] = k;
-      } else if (k === 'screen') {
-        // Enforce host authorization for primary screen sharing
-        if (!hostClientId || from === hostClientId) {
-          map[id.slice(0, 80)] = k;
+
+  private hasLocalSenders(st: PeerState): boolean {
+    for (const senders of st.senders.values()) {
+      if (senders.length > 0) return true;
+    }
+    return false;
+  }
+
+  private clearPeerDisconnectTimer(st: PeerState) {
+    if (st.disconnectTimer !== null) {
+      clearTimeout(st.disconnectTimer);
+      st.disconnectTimer = null;
+    }
+  }
+
+  private isPeerHealthy(st: PeerState): boolean {
+    return (
+      st.pc.connectionState === 'connected' &&
+      st.pc.iceConnectionState !== 'failed' &&
+      st.pc.iceConnectionState !== 'disconnected' &&
+      st.pc.iceConnectionState !== 'closed' &&
+      st.pc.signalingState === 'stable'
+    );
+  }
+
+  private serializeDescription(desc: RTCSessionDescription | RTCSessionDescriptionInit | null | undefined) {
+    if (!desc) return desc;
+    return typeof (desc as any).toJSON === 'function' ? (desc as any).toJSON() : desc;
+  }
+
+  private isMissingRemoteScreenFrom(id: string): boolean {
+    return !this.isLocal('screen') && this.remoteSharer() === id && !this.remote.get(id)?.screen;
+  }
+
+  private resetPeerRecoveryState(st: PeerState) {
+    st.recoveryAttempts = 0;
+    st.needsInitialOffer = false;
+    st.initialOfferInterrupts = 0;
+  }
+
+  private supersedeStalePeerRecoveryLocks() {
+    for (const st of this.pcs.values()) {
+      if (st.recoveryPromise !== null && st.recoveryEpoch !== this.transportEpoch) {
+        st.recoveryPromise = null;
+        st.recoveryEpoch = null;
+      }
+      if (st.stage1PendingEpoch !== null && st.stage1PendingEpoch !== this.transportEpoch) {
+        st.recoveryAttempts = Math.max(0, st.recoveryAttempts - 1);
+        st.stage1PendingEpoch = null;
+      }
+      if (st.initialOfferPendingEpoch !== null && st.initialOfferPendingEpoch !== this.transportEpoch) {
+        st.initialOfferPendingEpoch = null;
+        if (!this.isPcClosed(st.pc) && st.initialOfferInterrupts < this.maxRecoveryAttempts) {
+          st.initialOfferInterrupts += 1;
+          st.needsInitialOffer = true;
+        } else {
+          st.needsInitialOffer = false;
         }
       }
     }
-    const hadScreen = Object.values(this.announced.get(from) ?? {}).includes('screen');
+  }
+
+  private handleTransportStatus(status: ConnStatus) {
+    if (this.disposed) return;
+    if (status === this.lastTransportStatus) return;
+    this.lastTransportStatus = status;
+
+    if (status !== 'connected') {
+      this.transportEpoch++;
+      this.pendingRecoverSignals.clear();
+      this.recoverRequestTimestamps.clear();
+      this.supersedeStalePeerRecoveryLocks();
+      for (const st of this.pcs.values()) {
+        this.clearPeerDisconnectTimer(st);
+      }
+      this.notify();
+      return;
+    }
+
+    const isReconnect = this.hasBeenConnected;
+    this.hasBeenConnected = true;
+    if (!isReconnect) {
+      return;
+    }
+
+    this.transportEpoch++;
+    this.pendingRecoverSignals.clear();
+    this.recoverRequestTimestamps.clear();
+    this.supersedeStalePeerRecoveryLocks();
+    this.reconcileAnnouncedStreams();
+    if (this.hasHealthyLocalMedia()) {
+      this.announce();
+    }
+
+    for (const id of [...this.peerIds]) {
+      if (this.disposed || this.t.status !== 'connected') break;
+      const st = this.pcs.get(id);
+      const missingRemoteScreen = this.isMissingRemoteScreenFrom(id);
+      if (this.hasHealthyLocalMedia()) {
+        if (!st) {
+          this.ensureLocalTracksOnPeer(id);
+          if (missingRemoteScreen) {
+            this.requestOfferFromPeer(id, false);
+          }
+          continue;
+        }
+        this.ensureLocalTracksOnPeer(id);
+        if (!this.isPeerHealthy(st)) {
+          void this.recoverPeer(id, 'transport-reconnect');
+        } else {
+          this.resetPeerRecoveryState(st);
+          this.clearPeerDisconnectTimer(st);
+          if (missingRemoteScreen) {
+            this.requestOfferFromPeer(id, false);
+          }
+        }
+      } else if (st) {
+        if (!this.isPeerHealthy(st)) {
+          void this.recoverPeer(id, 'transport-reconnect');
+        } else {
+          this.resetPeerRecoveryState(st);
+          this.clearPeerDisconnectTimer(st);
+          if (missingRemoteScreen) {
+            this.requestOfferFromPeer(id, false);
+          }
+        }
+      } else if (missingRemoteScreen) {
+        this.requestOfferFromPeer(id, false);
+      }
+    }
+    this.notify();
+  }
+
+  private ensureLocalTracksOnPeer(id: string): boolean {
+    if (this.disposed || !this.peerIds.includes(id)) return false;
+    let addedAny = false;
+    for (const k of Object.keys(this.local) as MediaKind[]) {
+      const stream = this.local[k];
+      if (!stream) continue;
+      if (k === 'screen' && !this.isAuthorizedHostForScreen(this.t.clientId)) continue;
+      const liveTracks = stream.getTracks().filter((t) => t.readyState !== 'ended');
+      if (liveTracks.length === 0) continue;
+      const st = this.pcs.get(id);
+      const existing = st?.senders.get(k) ?? [];
+      const existingIds = new Set(existing.map((ts) => ts.trackId));
+      const needsAttach =
+        !st ||
+        existing.length !== liveTracks.length ||
+        liveTracks.some((tr) => !existingIds.has(tr.id));
+      if (needsAttach) {
+        this.addTo(id, k, stream, true);
+        addedAny = true;
+      }
+    }
+    return addedAny;
+  }
+
+  private peerHasAnnouncedMedia(id: string): boolean {
+    const map = this.announced.get(id);
+    return !!map && Object.keys(map).length > 0;
+  }
+
+  private scheduleDisconnectRecovery(id: string, st: PeerState) {
+    if (this.disposed || this.pcs.get(id) !== st || this.t.status !== 'connected') return;
+    if (st.recoveryAttempts >= this.maxRecoveryAttempts && !st.needsInitialOffer) return;
+    if (st.disconnectTimer !== null) return;
+
+    const expectedGen = st.generation;
+    const expectedEpoch = this.transportEpoch;
+    st.disconnectTimer = setTimeout(() => {
+      if (this.disposed) return;
+      const current = this.pcs.get(id);
+      if (!current || current !== st || current.generation !== expectedGen) return;
+      current.disconnectTimer = null;
+      if (expectedEpoch !== this.transportEpoch || this.t.status !== 'connected') return;
+      if (this.isPeerHealthy(current)) {
+        this.resetPeerRecoveryState(current);
+        return;
+      }
+      void this.recoverPeer(id, 'disconnected-timeout');
+    }, this.disconnectGraceMs);
+  }
+
+  private requestOfferFromPeer(id: string, resetPeer: boolean) {
+    if (this.disposed || this.t.status !== 'connected' || !this.peerIds.includes(id)) return;
+    if (!this.peerHasAnnouncedMedia(id)) return;
+    this.sig(id, { recover: 'offer', resetPeer });
+  }
+
+  private isPcClosed(pc: RTCPeerConnection): boolean {
+    return pc.connectionState === 'closed';
+  }
+
+  private acquireMakingOffer(st: PeerState): () => void {
+    st.makingOfferDepth += 1;
+    st.makingOffer = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      st.makingOfferDepth = Math.max(0, st.makingOfferDepth - 1);
+      st.makingOffer = st.makingOfferDepth > 0;
+    };
+  }
+
+  private runWithPeerLock(
+    id: string,
+    st: PeerState,
+    taskFn: (expectedEpoch: number) => Promise<void>
+  ): Promise<void> {
+    if (st.recoveryPromise && st.recoveryEpoch === this.transportEpoch) {
+      return st.recoveryPromise;
+    }
+    let release!: () => void;
+    const lock = new Promise<void>((res) => { release = res; });
+    const expectedGen = st.generation;
+    const expectedEpoch = this.transportEpoch;
+    st.recoveryPromise = lock;
+    st.recoveryEpoch = expectedEpoch;
+
+    void taskFn(expectedEpoch)
+      .catch((err) => {
+        console.warn(`[rtc] Peer recovery task error (${id})`, err);
+      })
+      .finally(() => {
+        if (
+          st.recoveryPromise === lock &&
+          st.generation === expectedGen &&
+          st.recoveryEpoch === expectedEpoch
+        ) {
+          st.recoveryPromise = null;
+          st.recoveryEpoch = null;
+        }
+        release();
+      });
+
+    return lock;
+  }
+
+  private async renegotiateWithIceRestart(
+    id: string,
+    st: PeerState
+  ): Promise<'sent' | 'collision' | 'aborted' | 'failed'> {
+    if (this.disposed || this.pcs.get(id) !== st || this.isPcClosed(st.pc) || this.t.status !== 'connected') {
+      return 'aborted';
+    }
+    const expectedEpoch = this.transportEpoch;
+    const expectedGen = st.generation;
+    const startOfferEpoch = st.remoteOfferEpoch;
+    const isAborted = () =>
+      this.disposed ||
+      this.pcs.get(id) !== st ||
+      st.generation !== expectedGen ||
+      expectedEpoch !== this.transportEpoch ||
+      this.isPcClosed(st.pc) ||
+      this.t.status !== 'connected';
+    const hasIncomingOfferCollision = () =>
+      st.remoteOfferEpoch !== startOfferEpoch || st.pc.signalingState === 'have-remote-offer';
+
+    const recordOutcome = (outcome: 'sent' | 'collision' | 'aborted' | 'failed') => {
+      if (
+        !this.disposed &&
+        this.pcs.get(id) === st &&
+        st.generation === expectedGen &&
+        expectedEpoch === this.transportEpoch
+      ) {
+        st.lastOfferOutcome = outcome;
+        st.lastOfferEpoch = expectedEpoch;
+      }
+      return outcome;
+    };
+
+    if (hasIncomingOfferCollision()) {
+      return recordOutcome('collision');
+    }
+
+    const releaseMakingOffer = this.acquireMakingOffer(st);
+    try {
+      if (st.pc.signalingState === 'have-local-offer' && typeof st.pc.setLocalDescription === 'function') {
+        try { await st.pc.setLocalDescription({ type: 'rollback' } as any); } catch { /* ignore if unsupported */ }
+        if (isAborted()) return recordOutcome('aborted');
+        if (hasIncomingOfferCollision()) return recordOutcome('collision');
+      }
+
+      if (typeof st.pc.restartIce === 'function') {
+        st.pc.restartIce();
+      }
+      if (isAborted()) return recordOutcome('aborted');
+      if (hasIncomingOfferCollision()) return recordOutcome('collision');
+
+      const offer = await st.pc.createOffer({ iceRestart: true });
+      if (isAborted()) return recordOutcome('aborted');
+      if (hasIncomingOfferCollision()) return recordOutcome('collision');
+
+      await st.pc.setLocalDescription(offer as any);
+      if (isAborted()) return recordOutcome('aborted');
+      if (hasIncomingOfferCollision()) return recordOutcome('collision');
+
+      const desc = this.serializeDescription(st.pc.localDescription ?? offer);
+      if (desc) {
+        this.sig(id, { description: desc });
+        return recordOutcome('sent');
+      }
+      return recordOutcome('failed');
+    } catch (err) {
+      if (isAborted()) {
+        return recordOutcome('aborted');
+      }
+      if (hasIncomingOfferCollision()) {
+        return recordOutcome('collision');
+      }
+      console.warn('[rtc] ICE restart renegotiation failed', err);
+      return recordOutcome('failed');
+    } finally {
+      releaseMakingOffer();
+    }
+  }
+
+  private replacePeerConnection(
+    id: string,
+    oldSt: PeerState | undefined,
+    nextRecoveryAttempts: number,
+    options?: { skipSignal?: boolean }
+  ): PeerState {
+    if (oldSt) {
+      this.clearPeerDisconnectTimer(oldSt);
+      oldSt.recoveryPromise = null;
+      oldSt.recoveryEpoch = null;
+      oldSt.stage1PendingEpoch = null;
+      oldSt.initialOfferPendingEpoch = null;
+      oldSt.needsInitialOffer = false;
+      oldSt.initialOfferInterrupts = 0;
+      oldSt.ssrcTrackMap.clear();
+      oldSt.retiredTrackIds.clear();
+      oldSt.retiredSsrcs.clear();
+      oldSt.retiredMediaTypes.clear();
+      oldSt.pc.ontrack = null;
+      oldSt.pc.onicecandidate = null;
+      oldSt.pc.onnegotiationneeded = null;
+      oldSt.pc.onconnectionstatechange = null;
+      oldSt.pc.oniceconnectionstatechange = null;
+      oldSt.pc.onicegatheringstatechange = null;
+      try { oldSt.pc.close(); } catch { /* already closed */ }
+      this.pcs.delete(id);
+    }
+    this.remote.delete(id);
+    this.inFlightStats.delete(id);
+    for (const k of [...this.rtpSamples.keys()]) {
+      if (k.startsWith(`${id}:`)) this.rtpSamples.delete(k);
+    }
+    for (const k of [...this.orphans.keys()]) {
+      if (k.startsWith(id + ':')) this.orphans.delete(k);
+    }
+
+    const nextSt = this.createPc(id, nextRecoveryAttempts);
+
+    if (this.hasHealthyLocalMedia()) {
+      for (const k of Object.keys(this.local) as MediaKind[]) {
+        const stream = this.local[k];
+        if (!stream) continue;
+        if (k === 'screen' && !this.isAuthorizedHostForScreen(this.t.clientId)) continue;
+        if (stream.getTracks().some((tr) => tr.readyState !== 'ended')) {
+          this.addTo(id, k, stream, true);
+        }
+      }
+    }
+
+    if (!options?.skipSignal && this.t.status === 'connected') {
+      if (this.hasLocalSenders(nextSt)) {
+        nextSt.needsInitialOffer = true;
+        void this.runWithPeerLock(id, nextSt, async (expectedEpoch) => {
+          if (
+            this.disposed ||
+            this.pcs.get(id) !== nextSt ||
+            expectedEpoch !== this.transportEpoch ||
+            this.t.status !== 'connected' ||
+            !this.peerIds.includes(id) ||
+            this.isPcClosed(nextSt.pc)
+          ) {
+            return;
+          }
+          nextSt.initialOfferPendingEpoch = expectedEpoch;
+          try {
+            const outcome = await this.renegotiateWithIceRestart(id, nextSt);
+            if (
+              !this.disposed &&
+              this.pcs.get(id) === nextSt &&
+              expectedEpoch === this.transportEpoch &&
+              outcome !== 'aborted' &&
+              outcome !== 'collision'
+            ) {
+              nextSt.needsInitialOffer = false;
+            }
+          } finally {
+            if (nextSt.initialOfferPendingEpoch === expectedEpoch) {
+              nextSt.initialOfferPendingEpoch = null;
+            }
+          }
+        });
+      } else {
+        this.requestOfferFromPeer(id, true);
+      }
+    }
+
+    this.notify();
+    return nextSt;
+  }
+
+  private async runPeerRecovery(id: string, st: PeerState, expectedEpoch: number): Promise<void> {
+    const expectedGen = st.generation;
+    const isStillCurrent = () =>
+      !this.disposed &&
+      this.pcs.get(id) === st &&
+      st.generation === expectedGen &&
+      expectedEpoch === this.transportEpoch &&
+      this.t.status === 'connected' &&
+      this.peerIds.includes(id);
+
+    if (!isStillCurrent()) return;
+
+    if (this.isPeerHealthy(st)) {
+      this.resetPeerRecoveryState(st);
+      this.clearPeerDisconnectTimer(st);
+      return;
+    }
+
+    if (st.recoveryAttempts >= this.maxRecoveryAttempts && !st.needsInitialOffer) {
+      return;
+    }
+
+    this.clearPeerDisconnectTimer(st);
+    const shouldReplaceClosed = this.isPcClosed(st.pc);
+
+    if (st.needsInitialOffer && !shouldReplaceClosed) {
+      st.needsInitialOffer = false;
+      st.initialOfferPendingEpoch = expectedEpoch;
+      try {
+        if (this.hasHealthyLocalMedia()) {
+          this.announce();
+          this.ensureLocalTracksOnPeer(id);
+          if (this.isMissingRemoteScreenFrom(id)) {
+            this.requestOfferFromPeer(id, false);
+          }
+        }
+        if (this.hasLocalSenders(st)) {
+          await this.renegotiateWithIceRestart(id, st);
+        } else {
+          if (st.initialOfferPendingEpoch === expectedEpoch) {
+            st.initialOfferPendingEpoch = null;
+          }
+          this.requestOfferFromPeer(id, true);
+        }
+      } finally {
+        if (st.initialOfferPendingEpoch === expectedEpoch) {
+          st.initialOfferPendingEpoch = null;
+        }
+      }
+      this.notify();
+      return;
+    }
+
+    // Stage 1: ICE restart / fresh offer request when PC is still alive and below Stage 2
+    if (st.recoveryAttempts === 0 && !shouldReplaceClosed) {
+      st.recoveryAttempts = 1;
+      st.stage1PendingEpoch = expectedEpoch;
+      try {
+        if (this.hasHealthyLocalMedia()) {
+          this.announce();
+          this.ensureLocalTracksOnPeer(id);
+          if (this.isMissingRemoteScreenFrom(id)) {
+            this.requestOfferFromPeer(id, false);
+          }
+          const outcome = await this.renegotiateWithIceRestart(id, st);
+          if (st.stage1PendingEpoch === expectedEpoch) {
+            st.stage1PendingEpoch = null;
+          }
+          if (outcome === 'failed' && isStillCurrent() && st.recoveryAttempts < this.maxRecoveryAttempts) {
+            this.replacePeerConnection(id, st, Math.min(this.maxRecoveryAttempts, st.recoveryAttempts + 1));
+          }
+        } else if (this.hasLocalSenders(st)) {
+          const outcome = await this.renegotiateWithIceRestart(id, st);
+          if (st.stage1PendingEpoch === expectedEpoch) {
+            st.stage1PendingEpoch = null;
+          }
+          if (outcome === 'failed' && isStillCurrent() && st.recoveryAttempts < this.maxRecoveryAttempts) {
+            this.replacePeerConnection(id, st, Math.min(this.maxRecoveryAttempts, st.recoveryAttempts + 1));
+          }
+        } else {
+          st.stage1PendingEpoch = null;
+          this.requestOfferFromPeer(id, false);
+        }
+      } finally {
+        if (st.stage1PendingEpoch === expectedEpoch) {
+          st.stage1PendingEpoch = null;
+        }
+      }
+      this.notify();
+      return;
+    }
+
+    if (!isStillCurrent()) return;
+
+    // Stage 2 (or already closed PC): cleanly tear down and rebuild RTCPeerConnection
+    const nextAttempts = Math.min(this.maxRecoveryAttempts, st.recoveryAttempts + 1);
+    if (this.hasHealthyLocalMedia()) {
+      this.announce();
+    }
+    this.replacePeerConnection(id, st, nextAttempts);
+  }
+
+  private recoverPeer(id: string, _reason: string): Promise<void> {
+    if (this.disposed || this.t.status !== 'connected' || !this.peerIds.includes(id)) {
+      return Promise.resolve();
+    }
+    const st = this.pcs.get(id);
+    if (!st) {
+      if (this.hasHealthyLocalMedia()) {
+        this.ensureLocalTracksOnPeer(id);
+      }
+      if (this.isMissingRemoteScreenFrom(id)) {
+        this.requestOfferFromPeer(id, false);
+      }
+      return Promise.resolve();
+    }
+
+    if (st.recoveryPromise && st.recoveryEpoch === this.transportEpoch) {
+      return st.recoveryPromise;
+    }
+
+    if (this.isPeerHealthy(st)) {
+      this.resetPeerRecoveryState(st);
+      this.clearPeerDisconnectTimer(st);
+      if (this.isMissingRemoteScreenFrom(id)) {
+        this.requestOfferFromPeer(id, false);
+      }
+      return Promise.resolve();
+    }
+
+    if (st.recoveryAttempts >= this.maxRecoveryAttempts && !st.needsInitialOffer) {
+      return Promise.resolve();
+    }
+
+    return this.runWithPeerLock(id, st, async (expectedEpoch) => {
+      await this.runPeerRecovery(id, st, expectedEpoch);
+    });
+  }
+
+  private announce() {
+    if (this.disposed) return;
+    const streams: Record<string, MediaKind> = {};
+    for (const [k, s] of Object.entries(this.local)) {
+      if (!s) continue;
+      if (k === 'screen' && !this.isAuthorizedHostForScreen(this.t.clientId)) continue;
+      streams[s.id] = k as MediaKind;
+    }
+    this.t.send('mm', { streams });
+  }
+
+  private applyRawAnnouncement(from: string, rawMap: Record<string, MediaKind>): boolean {
+    const map: Record<string, MediaKind> = {};
+    for (const [id, k] of Object.entries(rawMap)) {
+      if (k === 'mic' || k === 'cam') {
+        map[id] = k;
+      } else if (k === 'screen' && this.isAuthorizedHostForScreen(from)) {
+        map[id] = k;
+      }
+    }
+    const prevMap = this.announced.get(from) ?? {};
+    const changed =
+      Object.keys(prevMap).length !== Object.keys(map).length ||
+      Object.entries(map).some(([k, v]) => prevMap[k] !== v);
+    const hadScreen = Object.values(prevMap).includes('screen');
     const nowHasScreen = Object.values(map).includes('screen');
     this.announced.set(from, map);
     // drop remote streams that are no longer announced
@@ -1245,13 +1927,42 @@ export class MediaManager {
         }
       }
     }
-    for (const [key, stream] of [...this.orphans]) if (key.startsWith(from + ':') && map[stream.id]) { this.orphans.delete(key); this.assign(from, stream); }
+    for (const [key, stream] of [...this.orphans]) {
+      if (key.startsWith(from + ':') && map[stream.id]) {
+        this.orphans.delete(key);
+        this.assign(from, stream);
+      }
+    }
 
     if (nowHasScreen) {
       this.lastScreenState = this.remote.get(from)?.screen ? 'sharing' : 'connecting';
-    } else if (hadScreen && !nowHasScreen) {
+    } else if (hadScreen && !nowHasScreen && !this.remoteSharer() && !this.isLocal('screen')) {
       this.lastScreenState = 'ended';
     }
+    return changed;
+  }
+
+  private reconcileAnnouncedStreams(): boolean {
+    let anyChanged = false;
+    for (const [from, rawMap] of this.rawAnnounced) {
+      if (this.applyRawAnnouncement(from, rawMap)) {
+        anyChanged = true;
+      }
+    }
+    return anyChanged;
+  }
+
+  private onAnnounce(from: string, d: any) {
+    if (this.disposed) return;
+    if (!d || typeof d.streams !== 'object' || d.streams === null) return;
+    const rawMap: Record<string, MediaKind> = {};
+    for (const [id, k] of Object.entries(d.streams)) {
+      if (k === 'mic' || k === 'cam' || k === 'screen') {
+        rawMap[id.slice(0, 80)] = k;
+      }
+    }
+    this.rawAnnounced.set(from, rawMap);
+    this.applyRawAnnouncement(from, rawMap);
     this.notify();
   }
   private assign(from: string, stream: MediaStream) {
@@ -1829,8 +2540,9 @@ export class MediaManager {
     diag.outboundAudio = diag.outboundAudioStreams.find(s => s.source === 'screen-audio') ?? diag.outboundAudioStreams[0];
   }
 
-  private createPc(id: string): PeerState {
+  private createPc(id: string, recoveryAttempts = 0): PeerState {
     const pc = new RTCPeerConnection(this.cfg);
+    const generation = ++this.pcGenSeq;
     const st: PeerState = {
       pc,
       polite: this.t.clientId < id,
@@ -1841,25 +2553,92 @@ export class MediaManager {
       retiredTrackIds: new Set(),
       retiredSsrcs: new Set(),
       retiredMediaTypes: new Set(),
-      ssrcTrackMap: new Map()
+      ssrcTrackMap: new Map(),
+      generation,
+      disconnectTimer: null,
+      recoveryAttempts,
+      recoveryPromise: null,
+      recoveryEpoch: null,
+      stage1PendingEpoch: null,
+      initialOfferPendingEpoch: null,
+      needsInitialOffer: false,
+      initialOfferInterrupts: 0,
+      lastOfferOutcome: null,
+      lastOfferEpoch: null,
+      makingOfferDepth: 0,
+      remoteOfferEpoch: 0
     };
-    pc.onicecandidate = (e) => { if (e.candidate) this.sig(id, { candidate: e.candidate.toJSON() }); };
+    pc.onicecandidate = (e) => {
+      if (this.disposed || this.pcs.get(id) !== st || pc.connectionState === 'closed') return;
+      if (e.candidate) this.sig(id, { candidate: typeof (e.candidate as any).toJSON === 'function' ? e.candidate.toJSON() : e.candidate });
+    };
     pc.onnegotiationneeded = async () => {
-      try { st.makingOffer = true; await pc.setLocalDescription(); this.sig(id, { description: pc.localDescription?.toJSON() }); }
-      catch (e) { console.warn('[rtc] negotiation failed', e); }
-      finally { st.makingOffer = false; }
+      if (this.disposed || st.makingOffer || st.pc.signalingState !== 'stable' || this.pcs.get(id) !== st) return;
+      const expectedEpoch = this.transportEpoch;
+      const releaseMakingOffer = this.acquireMakingOffer(st);
+      try {
+        await pc.setLocalDescription();
+        if (
+          this.disposed ||
+          this.pcs.get(id) !== st ||
+          st.generation !== generation ||
+          expectedEpoch !== this.transportEpoch ||
+          pc.connectionState === 'closed' ||
+          this.t.status !== 'connected'
+        ) {
+          return;
+        }
+        const desc = this.serializeDescription(pc.localDescription);
+        if (desc) this.sig(id, { description: desc });
+      } catch (e) { console.warn('[rtc] negotiation failed', e); }
+      finally {
+        releaseMakingOffer();
+      }
     };
-    pc.ontrack = (e) => { if (e.streams[0]) this.assign(id, e.streams[0]); };
+    pc.ontrack = (e) => {
+      if (this.disposed || this.pcs.get(id) !== st) return;
+      if (e.streams[0]) this.assign(id, e.streams[0]);
+    };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed') pc.restartIce();
+      if (this.disposed || this.pcs.get(id) !== st) return;
+      const state = pc.connectionState;
+      if (state === 'connected') {
+        this.clearPeerDisconnectTimer(st);
+        this.resetPeerRecoveryState(st);
+      } else if (state === 'disconnected') {
+        this.scheduleDisconnectRecovery(id, st);
+      } else if (state === 'failed' || state === 'closed') {
+        this.clearPeerDisconnectTimer(st);
+        if (this.t.status === 'connected') {
+          void this.recoverPeer(id, `connection-${state}`);
+        }
+      }
       this.notify();
     };
-    pc.oniceconnectionstatechange = () => { this.notify(); };
-    pc.onicegatheringstatechange = () => { this.notify(); };
+    pc.oniceconnectionstatechange = () => {
+      if (this.disposed || this.pcs.get(id) !== st) return;
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        if (pc.connectionState === 'connected') {
+          this.clearPeerDisconnectTimer(st);
+          this.resetPeerRecoveryState(st);
+        }
+      } else if (iceState === 'disconnected') {
+        this.scheduleDisconnectRecovery(id, st);
+      } else if (iceState === 'failed' && this.t.status === 'connected') {
+        this.clearPeerDisconnectTimer(st);
+        void this.recoverPeer(id, 'ice-failed');
+      }
+      this.notify();
+    };
+    pc.onicegatheringstatechange = () => {
+      if (this.disposed || this.pcs.get(id) !== st) return;
+      this.notify();
+    };
     this.pcs.set(id, st);
     return st;
   }
-  private addTo(id: string, kind: MediaKind, stream: MediaStream) {
+  private addTo(id: string, kind: MediaKind, stream: MediaStream, liveOnly = false) {
     const st = this.pcs.get(id) ?? this.createPc(id);
     const existing = st.senders.get(kind);
     if (existing && existing.length > 0) {
@@ -1871,7 +2650,8 @@ export class MediaManager {
       this.refreshRetiredMediaTypes(st);
     }
     const senders: TrackSender[] = [];
-    for (const tr of stream.getTracks()) {
+    const tracks = liveOnly ? stream.getTracks().filter((t) => t.readyState !== 'ended') : stream.getTracks();
+    for (const tr of tracks) {
       try {
         const sender = st.pc.addTrack(tr, stream);
         const mediaType = tr.kind as 'audio' | 'video';
@@ -1948,6 +2728,13 @@ export class MediaManager {
   private dropPeer(id: string) {
     const st = this.pcs.get(id);
     if (st) {
+      this.clearPeerDisconnectTimer(st);
+      st.recoveryPromise = null;
+      st.recoveryEpoch = null;
+      st.stage1PendingEpoch = null;
+      st.initialOfferPendingEpoch = null;
+      st.needsInitialOffer = false;
+      st.initialOfferInterrupts = 0;
       st.ssrcTrackMap.clear();
       st.retiredTrackIds.clear();
       st.retiredSsrcs.clear();
@@ -1955,11 +2742,16 @@ export class MediaManager {
       st.pc.ontrack = null;
       st.pc.onicecandidate = null;
       st.pc.onnegotiationneeded = null;
-      st.pc.close();
+      st.pc.onconnectionstatechange = null;
+      st.pc.oniceconnectionstatechange = null;
+      st.pc.onicegatheringstatechange = null;
+      try { st.pc.close(); } catch { /* already closed */ }
       this.pcs.delete(id);
     }
-    this.remote.delete(id); this.announced.delete(id);
+    this.remote.delete(id); this.announced.delete(id); this.rawAnnounced.delete(id);
     this.inFlightStats.delete(id);
+    this.recoverRequestTimestamps.delete(id);
+    this.pendingRecoverSignals.delete(id);
     for (const k of [...this.rtpSamples.keys()]) {
       if (k.startsWith(`${id}:`)) this.rtpSamples.delete(k);
     }
@@ -1967,7 +2759,124 @@ export class MediaManager {
     this.notify();
   }
 
+  private async handleRecoverOfferSignal(from: string, initialResetPeer: boolean): Promise<void> {
+    if (!this.hasHealthyLocalMedia()) {
+      this.announce();
+      return;
+    }
+    this.announce();
+
+    const requestEpoch = this.transportEpoch;
+    let resetPeer = initialResetPeer;
+
+    for (let pass = 0; pass < 4; pass++) {
+      if (
+        this.disposed ||
+        this.t.status !== 'connected' ||
+        !this.peerIds.includes(from) ||
+        requestEpoch !== this.transportEpoch ||
+        !this.hasHealthyLocalMedia()
+      ) {
+        return;
+      }
+
+      const current = this.pcs.get(from);
+      if (current && current.recoveryPromise && current.recoveryEpoch === this.transportEpoch) {
+        const targetGen = current.generation;
+        const prevPending = this.pendingRecoverSignals.get(from);
+        const mergedReset =
+          (prevPending && prevPending.epoch === requestEpoch ? prevPending.resetPeer : false) ||
+          resetPeer;
+        const mySeq = ++this.recoverSignalSeq;
+        this.pendingRecoverSignals.set(from, {
+          seq: mySeq,
+          resetPeer: mergedReset,
+          epoch: requestEpoch
+        });
+
+        await current.recoveryPromise;
+
+        const latestPending = this.pendingRecoverSignals.get(from);
+        if (!latestPending || latestPending.seq !== mySeq) {
+          return;
+        }
+        this.pendingRecoverSignals.delete(from);
+
+        if (
+          this.disposed ||
+          this.t.status !== 'connected' ||
+          !this.peerIds.includes(from) ||
+          requestEpoch !== this.transportEpoch ||
+          !this.hasHealthyLocalMedia()
+        ) {
+          return;
+        }
+
+        const afterSt = this.pcs.get(from);
+        if (afterSt && afterSt.generation !== targetGen) {
+          // Existing PC was replaced by a newer peer connection during the lock; do not destroy the newer PC.
+          return;
+        }
+        if (
+          afterSt === current &&
+          !mergedReset &&
+          current.lastOfferOutcome === 'sent' &&
+          current.lastOfferEpoch === requestEpoch
+        ) {
+          // The active lock already sent a fresh offer for this transport epoch.
+          return;
+        }
+        resetPeer = mergedReset;
+        continue;
+      }
+
+      const needsReplace =
+        resetPeer ||
+        !current ||
+        this.isPcClosed(current.pc) ||
+        current.pc.connectionState === 'failed' ||
+        current.pc.connectionState === 'disconnected' ||
+        current.pc.signalingState !== 'stable';
+
+      if (needsReplace) {
+        this.replacePeerConnection(from, current, 0);
+        return;
+      }
+
+      const targetGen = current.generation;
+      await this.runWithPeerLock(from, current, async (expectedEpoch) => {
+        if (
+          this.disposed ||
+          this.pcs.get(from) !== current ||
+          current.generation !== targetGen ||
+          expectedEpoch !== this.transportEpoch ||
+          this.t.status !== 'connected' ||
+          !this.peerIds.includes(from)
+        ) {
+          return;
+        }
+        this.ensureLocalTracksOnPeer(from);
+        const outcome = await this.renegotiateWithIceRestart(from, current);
+        if (
+          outcome === 'failed' &&
+          !this.disposed &&
+          this.pcs.get(from) === current &&
+          current.generation === targetGen &&
+          expectedEpoch === this.transportEpoch &&
+          this.t.status === 'connected' &&
+          this.peerIds.includes(from) &&
+          current.recoveryAttempts < this.maxRecoveryAttempts
+        ) {
+          const nextAttempts = Math.min(this.maxRecoveryAttempts, current.recoveryAttempts + 2);
+          this.replacePeerConnection(from, current, nextAttempts);
+        }
+      });
+      return;
+    }
+  }
+
   private async onSignal(from: string, d: any) {
+    if (this.disposed) return;
     if (!d || d.to !== this.t.clientId) return;
     // SEC-03 fix: Validate sender is in the authorized room roster before allocating resources.
     // Reject unknown or departed peers to prevent unbounded RTCPeerConnection allocation.
@@ -1976,22 +2885,68 @@ export class MediaManager {
     // Room max is typically 6-12; we allow up to 12 peers (max room size).
     const MAX_PEERS = 12;
     if (this.pcs.size >= MAX_PEERS && !this.pcs.has(from)) return;
-    const st = this.pcs.get(from) ?? this.createPc(from);
+
+    if (d.recover === 'offer') {
+      if (this.t.status !== 'connected') return;
+      const now = this.now();
+      const lastReq = this.recoverRequestTimestamps.get(from);
+      if (
+        lastReq !== undefined &&
+        lastReq.epoch === this.transportEpoch &&
+        now >= lastReq.at &&
+        now - lastReq.at < this.recoverRequestCooldownMs
+      ) {
+        return;
+      }
+      this.recoverRequestTimestamps.set(from, { at: now, epoch: this.transportEpoch });
+
+      try {
+        await this.handleRecoverOfferSignal(from, Boolean(d.resetPeer));
+      } catch (e) {
+        console.warn('[rtc] recover offer signal error', e);
+      }
+      return;
+    }
+
+    let st = this.pcs.get(from);
+    if (!st) {
+      st = this.createPc(from);
+    } else if (st.pc.connectionState === 'closed') {
+      st = this.replacePeerConnection(from, st, 0, { skipSignal: true });
+    }
+    const expectedGen = st.generation;
+    const expectedEpoch = this.transportEpoch;
     try {
       if (d.description && typeof d.description.type === 'string') {
         const collision = d.description.type === 'offer' && (st.makingOffer || st.pc.signalingState !== 'stable');
         st.ignoreOffer = !st.polite && collision;
         if (st.ignoreOffer) return;
+        if (d.description.type === 'offer') {
+          st.remoteOfferEpoch++;
+        }
         await st.pc.setRemoteDescription(d.description);
+        if (this.disposed || this.pcs.get(from) !== st || st.generation !== expectedGen) return;
         if (st.candidateQueue.length) {
           for (const cand of st.candidateQueue) {
+            if (this.disposed || this.pcs.get(from) !== st || st.generation !== expectedGen) return;
             try { await st.pc.addIceCandidate(cand); } catch (e) { console.warn('[rtc] queued candidate error', e); }
           }
           st.candidateQueue = [];
         }
         if (d.description.type === 'offer') {
           await st.pc.setLocalDescription();
-          this.sig(from, { description: st.pc.localDescription?.toJSON() });
+          if (
+            this.disposed ||
+            this.pcs.get(from) !== st ||
+            st.generation !== expectedGen ||
+            expectedEpoch !== this.transportEpoch ||
+            st.pc.connectionState === 'closed' ||
+            this.t.status !== 'connected'
+          ) {
+            return;
+          }
+          const desc = this.serializeDescription(st.pc.localDescription);
+          if (desc) this.sig(from, { description: desc });
         }
       } else if (d.candidate) {
         if (!st.pc.remoteDescription) {

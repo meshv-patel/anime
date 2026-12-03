@@ -1105,9 +1105,12 @@ async function run() {
   const {
     classifyAuthorityError,
     createRoomAuthorityController,
+    resolveAuthoritativeHostClientId,
     resolveEpochSequenceBaseline,
     wireRoomSessionRuntime
   } = await import('../src/hooks/useRoomSession');
+  const { BaseTransport } = await import('../src/realtime/transport');
+  const { MediaManager, MediaError } = await import('../src/media/mediaManager');
   const { LocalTransport } = await import('../src/realtime/localTransport');
   const { createRoom: createDemoRoom, getRoom: getDemoRoom, registerHostPubKey: registerDemoPubKey, heartbeat: demoHeartbeat, setHostOnly: setDemoHostOnly, updatePlayback: updateDemoPlayback } = await import('../src/realtime/roomApi');
   const { generateHostKeyHandle: realGenerateHostKeyHandle, resetReplayCacheForTests: resetSecReplayCache, signPlaybackPayload: realSignPlaybackPayload, verifyPlaybackSignature: realVerifyPlaybackSignature } = await import('../src/lib/security');
@@ -3856,6 +3859,628 @@ async function run() {
 
   check('Section 7d completed all regression checks', () => {
     assert.equal(section7dCompleted, EXPECTED_SECTION_7D_TESTS);
+  });
+
+  console.log('\n7e. ISS-07 / D5 Bounded Host Presence Selection & Reconnect Convergence');
+
+  let section7eCompleted = 0;
+  const EXPECTED_SECTION_7E_TESTS = 5;
+
+  const mkPresencePeer = (clientId: string, userId: string, joinedAt: number): Peer => ({
+    clientId,
+    userId,
+    nickname: userId,
+    avatar: '🌸',
+    joinedAt
+  });
+
+  const withMockWebRtcGlobals = async (fn: (stats: { getDisplayCalls: () => number }) => Promise<void>) => {
+    const prevWindow = (globalThis as any).window;
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const prevPc = (globalThis as any).RTCPeerConnection;
+    const prevMs = (globalThis as any).MediaStream;
+    let displayCalls = 0;
+
+    class ScopedTrack {
+      id = 't-' + Math.random().toString(36).slice(2);
+      enabled = true;
+      readyState = 'live';
+      muted = false;
+      contentHint = '';
+      private ls: Record<string, Function[]> = {};
+      constructor(public kind: 'video' | 'audio') {}
+      addEventListener(e: string, f: Function) { (this.ls[e] ??= []).push(f); }
+      removeEventListener(e: string, f: Function) { this.ls[e] = (this.ls[e] || []).filter((x) => x !== f); }
+      stop() { this.readyState = 'ended'; (this.ls['ended'] || []).forEach((f) => f()); }
+      getSettings() { return { displaySurface: 'browser' }; }
+    }
+    class ScopedStream {
+      id = 's-' + Math.random().toString(36).slice(2);
+      constructor(private tracks: ScopedTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === 'video'); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === 'audio'); }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+    class ScopedPc {
+      connectionState: RTCPeerConnectionState = 'connected';
+      iceConnectionState: RTCIceConnectionState = 'connected';
+      signalingState: RTCSignalingState = 'stable';
+      onicecandidate: any = null;
+      onnegotiationneeded: any = null;
+      ontrack: any = null;
+      onconnectionstatechange: any = null;
+      oniceconnectionstatechange: any = null;
+      onicegatheringstatechange: any = null;
+      localDescription: any = null;
+      remoteDescription: any = null;
+      senders: any[] = [];
+      iceRestartCalls = 0;
+      addTrack(track: any) { const s = { track, getParameters: () => ({ encodings: [{}] }), setParameters: async () => {} }; this.senders.push(s); return s; }
+      removeTrack(s: any) { this.senders = this.senders.filter((x) => x !== s); }
+      async getStats() { return new Map(); }
+      async createOffer(opts?: any) { return { type: 'offer', sdp: opts?.iceRestart ? 'ice-restart' : 'offer' }; }
+      async createAnswer() { return { type: 'answer', sdp: 'answer' }; }
+      async setLocalDescription(d?: any) {
+        const chosen = d || (this.remoteDescription?.type === 'offer' ? { type: 'answer', sdp: 'answer' } : { type: 'offer', sdp: 'local' });
+        this.localDescription = chosen;
+        this.signalingState = chosen.type === 'offer' ? 'have-local-offer' : 'stable';
+      }
+      async setRemoteDescription(d: any) { this.remoteDescription = d; this.signalingState = d?.type === 'offer' ? 'have-remote-offer' : 'stable'; }
+      async addIceCandidate() {}
+      restartIce() { this.iceRestartCalls++; }
+      close() { this.connectionState = 'closed'; this.iceConnectionState = 'closed'; }
+    }
+
+    (globalThis as any).window = { isSecureContext: true };
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          async getDisplayMedia() {
+            displayCalls++;
+            return new ScopedStream([new ScopedTrack('video'), new ScopedTrack('audio')]);
+          },
+          async getUserMedia() {
+            return new ScopedStream([new ScopedTrack('audio')]);
+          }
+        }
+      },
+      configurable: true
+    });
+    (globalThis as any).RTCPeerConnection = ScopedPc;
+    (globalThis as any).MediaStream = ScopedStream;
+
+    try {
+      await fn({ getDisplayCalls: () => displayCalls });
+    } finally {
+      (globalThis as any).window = prevWindow;
+      if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+      else delete (globalThis as any).navigator;
+      (globalThis as any).RTCPeerConnection = prevPc;
+      (globalThis as any).MediaStream = prevMs;
+    }
+  };
+
+  check('resolveAuthoritativeHostClientId selects newest host across ascending Presence, ties deterministically, and fails closed on invalid inputs', () => {
+    const oldPeer = mkPresencePeer('cid-old', 'user-host', 1000);
+    const newPeer = mkPresencePeer('cid-new', 'user-host', 2000);
+    const viewerPeer = mkPresencePeer('cid-viewer', 'user-viewer', 500);
+
+    // 1. Ascending Presence order (old before new, as BaseTransport.setPeers sorts) picks newest
+    const ascRes = resolveAuthoritativeHostClientId({
+      peers: [viewerPeer, oldPeer, newPeer],
+      hostId: 'user-host',
+      authorityVerified: true
+    });
+    assert.deepEqual(ascRes, { clientId: 'cid-new', reason: 'resolved', candidateCount: 2 });
+
+    // Reversed order produces identical winner
+    const descRes = resolveAuthoritativeHostClientId({
+      peers: [newPeer, oldPeer, viewerPeer],
+      hostId: 'user-host',
+      authorityVerified: true
+    });
+    assert.deepEqual(descRes, { clientId: 'cid-new', reason: 'resolved', candidateCount: 2 });
+
+    // 2. Equal joinedAt tie breaks deterministically regardless of array order
+    const tieA = mkPresencePeer('cid-alpha', 'user-host', 5000);
+    const tieB = mkPresencePeer('cid-zeta', 'user-host', 5000);
+    const tie1 = resolveAuthoritativeHostClientId({ peers: [tieA, tieB], hostId: 'user-host', authorityVerified: true });
+    const tie2 = resolveAuthoritativeHostClientId({ peers: [tieB, tieA], hostId: 'user-host', authorityVerified: true });
+    assert.equal(tie1.reason, 'resolved');
+    assert.equal(tie1.clientId, 'cid-zeta');
+    assert.equal(tie2.clientId, tie1.clientId);
+
+    // 3. Absent host fails closed
+    const absent = resolveAuthoritativeHostClientId({ peers: [viewerPeer], hostId: 'user-host', authorityVerified: true });
+    assert.equal(absent.clientId, null);
+    assert.equal(absent.reason, 'host-not-present');
+
+    // 4. Unverified authority fails closed even with valid host present
+    const unverified = resolveAuthoritativeHostClientId({ peers: [newPeer, viewerPeer], hostId: 'user-host', authorityVerified: false });
+    assert.equal(unverified.clientId, null);
+    assert.equal(unverified.reason, 'unverified-authority');
+
+    // 5a. Empty / whitespace hostId fails closed
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [newPeer], hostId: '', authorityVerified: true }).reason, 'missing-host-id');
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [newPeer], hostId: '   ', authorityVerified: true }).reason, 'missing-host-id');
+
+    // 5b. Multiple candidates with missing/malformed timestamps fail closed
+    const badTs = { clientId: 'cid-bad', userId: 'user-host', nickname: 'H', avatar: '', joinedAt: Number.NaN } as Peer;
+    const missingTs = { clientId: 'cid-missing', userId: 'user-host', nickname: 'H', avatar: '' } as unknown as Peer;
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [oldPeer, badTs], hostId: 'user-host', authorityVerified: true }).reason, 'malformed-host-presence');
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [oldPeer, missingTs], hostId: 'user-host', authorityVerified: true }).reason, 'ambiguous-host-presence');
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [missingTs, { ...missingTs, clientId: 'cid-missing-2' }], hostId: 'user-host', authorityVerified: true }).reason, 'ambiguous-host-presence');
+
+    // 5c. Malformed host clientId or negative joinedAt fails closed
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [{ ...newPeer, clientId: '' }], hostId: 'user-host', authorityVerified: true }).reason, 'malformed-host-presence');
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [{ ...newPeer, joinedAt: -10 }], hostId: 'user-host', authorityVerified: true }).reason, 'malformed-host-presence');
+
+    // 5d. Inconsistent Presence (conflicting userId for same clientId, or myClientId claimed by other user) fails closed
+    const conflictA = mkPresencePeer('cid-dup', 'user-host', 100);
+    const conflictB = mkPresencePeer('cid-dup', 'user-other', 200);
+    assert.equal(resolveAuthoritativeHostClientId({ peers: [conflictA, conflictB], hostId: 'user-host', authorityVerified: true }).reason, 'inconsistent-presence');
+    assert.equal(
+      resolveAuthoritativeHostClientId({
+        peers: [mkPresencePeer('my-cid', 'user-host', 100)],
+        hostId: 'user-host',
+        authorityVerified: true,
+        currentUserId: 'user-viewer',
+        myClientId: 'my-cid'
+      }).reason,
+      'inconsistent-presence'
+    );
+    section7eCompleted += 1;
+  });
+
+  await checkAsync('wireRoomSessionRuntime + LocalTransport resolves refreshed host while stale host Presence remains visible', async () => {
+    await withMockWebRtcGlobals(async () => {
+      const kp = await realGenerateHostKeyHandle('room-d5-refresh');
+      const room: HarnessRoom = {
+        id: 'room-d5-refresh',
+        hostId: 'u-host',
+        hostEpoch: 1,
+        hostSeq: 0,
+        hostPubkey: kp.publicKeyStr,
+        hostOnly: true,
+        playback: { op: 'pause', time: 0, playing: false, seq: 0, at: 1000 },
+        expiresAt: Date.now() + 60_000
+      };
+      const mkMockApi = (r: HarnessRoom) => ({
+        getRoom: async () => r,
+        claimHost: async () => r,
+        heartbeat: async () => {},
+        getHostKeyHandle: async () => kp,
+        generateHostKeyHandle: async () => kp,
+        registerHostPubKey: async () => r,
+        updatePlayback: async () => r
+      });
+
+      const oldHostT = new LocalTransport(room.id);
+      const viewerT = new LocalTransport(room.id);
+      const newHostT = new LocalTransport(room.id);
+
+      const mkRuntime = (t: InstanceType<typeof LocalTransport>, uid: string, nick: string, media?: InstanceType<typeof MediaManager>) => {
+        const roomRef = { current: room as HarnessRoom | null };
+        const peersRef = { current: [] as Peer[] };
+        const hostOnlyRef = { current: true };
+        return wireRoomSessionRuntime({
+          roomId: room.id,
+          userId: uid,
+          initialRoom: room,
+          initialAuthorityVerified: true,
+          initialBaselineSeq: 0,
+          profile: { nickname: nick, avatar: '🌸' },
+          transport: t,
+          media,
+          roomRef,
+          peersRef,
+          hostOnlyRef,
+          isDisposed: () => false,
+          onRoomUpdated: () => {},
+          onHostOnlyUpdated: () => {},
+          onAuthorityChange: () => {},
+          onPeersUpdated: () => {},
+          onStatusUpdated: () => {},
+          onSourceUpdated: () => {},
+          onSyncStatusUpdated: () => {},
+          onRoomExpired: () => {},
+          roomApi: mkMockApi(room),
+          monitorIntervalMs: 60_000,
+          authorityTiming: { initialRequestDelayMs: 10, retryDelayMs: 10, maxRecoveryAttempts: 2 }
+        });
+      };
+
+      const oldRt = mkRuntime(oldHostT, 'u-host', 'HostOld');
+      const viewerRt = mkRuntime(viewerT, 'u-viewer', 'Viewer');
+      const newRt = mkRuntime(newHostT, 'u-host', 'HostNew');
+
+      oldHostT.join({ userId: 'u-host', nickname: 'HostOld', avatar: '🌸', joinedAt: 1000 });
+      viewerT.join({ userId: 'u-viewer', nickname: 'Viewer', avatar: '🦊', joinedAt: 1500 });
+      await new Promise((r) => setTimeout(r, 15));
+      newHostT.join({ userId: 'u-host', nickname: 'HostNew', avatar: '🌸', joinedAt: 2000 });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Even though oldHostT (joinedAt=1000) precedes newHostT (joinedAt=2000) in ascending peers list,
+      // newHostT MUST win host resolution and oldHostT MUST be denied.
+      let oldDenied = false;
+      try {
+        await oldRt.media.start('screen');
+      } catch (e) {
+        oldDenied = e instanceof MediaError && e.code === 'denied';
+      }
+      assert.equal(oldDenied, true);
+
+      await newRt.media.start('screen');
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(newRt.media.isLocal('screen'), true);
+      assert.equal(viewerRt.media.remoteSharer(), newHostT.clientId);
+
+      // Even if old tab spoofs mm manually, viewer keeps newHostT as authoritative sharer
+      oldHostT.send('mm', { streams: { 'spoof-old-stream': 'screen' } });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(viewerRt.media.remoteSharer(), newHostT.clientId);
+
+      oldRt.cleanup();
+      viewerRt.cleanup();
+      newRt.cleanup();
+    });
+    section7eCompleted += 1;
+  });
+
+  await checkAsync('wireRoomSessionRuntime integrates authority verification + mock LiveTransport reconnect recovery end-to-end', async () => {
+    await withMockWebRtcGlobals(async ({ getDisplayCalls }) => {
+      const kp = await realGenerateHostKeyHandle('room-d5-live');
+      const room: HarnessRoom = {
+        id: 'room-d5-live',
+        hostId: 'u-host',
+        hostEpoch: 1,
+        hostSeq: 0,
+        hostPubkey: kp.publicKeyStr,
+        hostOnly: true,
+        playback: { op: 'pause', time: 0, playing: false, seq: 0, at: 1000 },
+        expiresAt: Date.now() + 60_000
+      };
+
+      class LiveHub {
+        peers: Peer[] = [];
+        members = new Set<MockLiveTransport>();
+        relay(from: MockLiveTransport, event: string, data: any) {
+          if (from.status !== 'connected') return;
+          for (const m of this.members) {
+            if (m !== from && m.status === 'connected') m.deliver(event, data, from.clientId);
+          }
+        }
+        syncPresence() {
+          for (const m of this.members) m.deliverPeers(this.peers);
+        }
+      }
+
+      class MockLiveTransport extends BaseTransport {
+        sent: Array<{ event: string; data: any }> = [];
+        constructor(private hub: LiveHub) {
+          super();
+          hub.members.add(this);
+        }
+        join(meta: Omit<Peer, 'clientId'>) {
+          this.setStatus('connected');
+          this.hub.peers = [...this.hub.peers.filter((p) => p.clientId !== this.clientId), { ...meta, clientId: this.clientId }];
+          this.hub.syncPresence();
+        }
+        leave() {
+          this.hub.members.delete(this);
+          this.hub.peers = this.hub.peers.filter((p) => p.clientId !== this.clientId);
+          this.setStatus('offline');
+        }
+        setConnStatus(s: ConnStatus) { this.setStatus(s); }
+        deliver(event: string, data: any, from: string) { this.emit(event, data, from); }
+        deliverPeers(list: Peer[]) { this.setPeers(list); }
+        send(event: string, data: any) {
+          if (this.status !== 'connected') return;
+          this.sent.push({ event, data });
+          this.hub.relay(this, event, data);
+        }
+      }
+
+      const hub = new LiveHub();
+      const hostT = new MockLiveTransport(hub);
+      const viewerT = new MockLiveTransport(hub);
+
+      const mkApi = () => ({
+        getRoom: async () => room,
+        claimHost: async () => room,
+        heartbeat: async () => {},
+        getHostKeyHandle: async () => kp,
+        generateHostKeyHandle: async () => kp,
+        registerHostPubKey: async () => room,
+        updatePlayback: async () => room
+      });
+
+      const hostRt = wireRoomSessionRuntime({
+        roomId: room.id,
+        userId: 'u-host',
+        initialRoom: room,
+        initialAuthorityVerified: true,
+        initialBaselineSeq: 0,
+        profile: { nickname: 'Host', avatar: '🌸' },
+        transport: hostT,
+        media: new MediaManager(hostT, { iceServers: [] }, undefined, { disconnectGraceMs: 25, maxRecoveryAttempts: 2 }),
+        roomRef: { current: room },
+        peersRef: { current: [] },
+        hostOnlyRef: { current: true },
+        isDisposed: () => false,
+        onRoomUpdated: () => {},
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: () => {},
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: () => {},
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: mkApi(),
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 10, retryDelayMs: 10, maxRecoveryAttempts: 2 }
+      });
+
+      const viewerRt = wireRoomSessionRuntime({
+        roomId: room.id,
+        userId: 'u-viewer',
+        initialRoom: room,
+        initialAuthorityVerified: false, // simulates viewer still reconciling authority while mm arrives!
+        initialBaselineSeq: 0,
+        profile: { nickname: 'Viewer', avatar: '🦊' },
+        transport: viewerT,
+        media: new MediaManager(viewerT, { iceServers: [] }, undefined, { disconnectGraceMs: 25, maxRecoveryAttempts: 2 }),
+        roomRef: { current: room },
+        peersRef: { current: [] },
+        hostOnlyRef: { current: true },
+        isDisposed: () => false,
+        onRoomUpdated: () => {},
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: () => {},
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: () => {},
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: mkApi(),
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 10, retryDelayMs: 10, maxRecoveryAttempts: 2 }
+      });
+
+      hostT.join({ userId: 'u-host', nickname: 'Host', avatar: '🌸', joinedAt: 100 });
+      viewerT.join({ userId: 'u-viewer', nickname: 'Viewer', avatar: '🦊', joinedAt: 200 });
+
+      // Host shares screen while viewer authority is still unverified -> viewer must fail closed until verified
+      await hostRt.media.start('screen');
+      assert.equal(getDisplayCalls(), 1);
+      assert.equal(viewerRt.media.remoteSharer(), null);
+
+      // Viewer finishes authority verification -> handleAuthorityUpdate() converges announced screen immediately
+      await viewerRt.authority.reconcileRoom('connected');
+      assert.equal(viewerRt.authority.isAuthorityVerified(), true);
+      assert.equal(viewerRt.media.remoteSharer(), hostT.clientId);
+
+      // Now simulate transport interruption & WebRTC degradation with unchanged peerIds
+      const hostPc = (hostRt.media as any).pcs.get(viewerT.clientId).pc;
+      hostT.sent = [];
+      viewerT.sent = [];
+      hostT.setConnStatus('reconnecting');
+      viewerT.setConnStatus('reconnecting');
+      hostPc.connectionState = 'failed';
+      hostPc.onconnectionstatechange?.();
+      assert.equal(hostT.sent.length, 0); // no offers sent while disconnected
+
+      hostT.setConnStatus('connected');
+      viewerT.setConnStatus('connected');
+      await hostRt.authority.reconcileRoom('connected');
+      await viewerRt.authority.reconcileRoom('connected');
+      await new Promise((r) => setTimeout(r, 20));
+
+      const hostOffersAfterReconnect = hostT.sent.filter((m) => m.event === 'rtc' && m.data?.to === viewerT.clientId && m.data?.description?.type === 'offer');
+      assert.ok(hostOffersAfterReconnect.length >= 1);
+      assert.equal(getDisplayCalls(), 1); // never re-captured screen
+
+      hostRt.cleanup();
+      viewerRt.cleanup();
+    });
+    section7eCompleted += 1;
+  });
+
+  await checkAsync('wireRoomSessionRuntime keeps new host stream across old-tab departure and fails closed when host is absent', async () => {
+    await withMockWebRtcGlobals(async () => {
+      const kp = await realGenerateHostKeyHandle('room-d5-depart');
+      const room: HarnessRoom = {
+        id: 'room-d5-depart',
+        hostId: 'u-host',
+        hostEpoch: 1,
+        hostSeq: 0,
+        hostPubkey: kp.publicKeyStr,
+        hostOnly: true,
+        playback: { op: 'pause', time: 0, playing: false, seq: 0, at: 1000 },
+        expiresAt: Date.now() + 60_000
+      };
+      const mkMockApi = () => ({
+        getRoom: async () => room,
+        claimHost: async () => room,
+        heartbeat: async () => {},
+        getHostKeyHandle: async () => kp,
+        generateHostKeyHandle: async () => kp,
+        registerHostPubKey: async () => room,
+        updatePlayback: async () => room
+      });
+
+      const oldT = new LocalTransport(room.id);
+      const newT = new LocalTransport(room.id);
+      const viewerT = new LocalTransport(room.id);
+
+      const mkRt = (t: InstanceType<typeof LocalTransport>, uid: string) => wireRoomSessionRuntime({
+        roomId: room.id,
+        userId: uid,
+        initialRoom: room,
+        initialAuthorityVerified: true,
+        initialBaselineSeq: 0,
+        profile: { nickname: uid, avatar: '🌸' },
+        transport: t,
+        roomRef: { current: room },
+        peersRef: { current: [] },
+        hostOnlyRef: { current: true },
+        isDisposed: () => false,
+        onRoomUpdated: () => {},
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: () => {},
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: () => {},
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: mkMockApi(),
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 10, retryDelayMs: 10, maxRecoveryAttempts: 2 }
+      });
+
+      const oldRt = mkRt(oldT, 'u-host');
+      const viewerRt = mkRt(viewerT, 'u-viewer');
+      const newRt = mkRt(newT, 'u-host');
+
+      oldT.join({ userId: 'u-host', nickname: 'Old', avatar: '🌸', joinedAt: 100 });
+      viewerT.join({ userId: 'u-viewer', nickname: 'V', avatar: '🦊', joinedAt: 150 });
+      await new Promise((r) => setTimeout(r, 15));
+      newT.join({ userId: 'u-host', nickname: 'New', avatar: '🌸', joinedAt: 200 });
+      await new Promise((r) => setTimeout(r, 20));
+
+      await newRt.media.start('screen');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(viewerRt.media.remoteSharer(), newT.clientId);
+
+      // Stale host tab leaves Presence: viewer must preserve newT's screen share
+      oldRt.cleanup();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(newRt.media.isLocal('screen'), true);
+      assert.equal(viewerRt.media.remoteSharer(), newT.clientId);
+
+      // Authoritative host leaves Presence: viewer must fail closed and reject start('screen')
+      newRt.cleanup();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(viewerRt.media.remoteSharer(), null);
+      let viewerDenied = false;
+      try {
+        await viewerRt.media.start('screen');
+      } catch (e) {
+        viewerDenied = e instanceof MediaError && e.code === 'denied';
+      }
+      assert.equal(viewerDenied, true);
+
+      viewerRt.cleanup();
+    });
+    section7eCompleted += 1;
+  });
+
+  await checkAsync('D5.1 (m1): applyServerRoomSnapshot updates authorityVerified before onRoomUpdated triggers handleAuthorityUpdate', async () => {
+    await withMockWebRtcGlobals(async () => {
+      const kpA = await realGenerateHostKeyHandle('room-d51-m1');
+      const kpB = await realGenerateHostKeyHandle('room-d51-m1-b');
+      const initialRoom: HarnessRoom = {
+        id: 'room-d51-m1',
+        hostId: 'u-host-a',
+        hostEpoch: 1,
+        hostSeq: 0,
+        hostPubkey: kpA.publicKeyStr,
+        hostOnly: true,
+        playback: { op: 'pause', time: 0, playing: false, seq: 0, at: 1000 },
+        expiresAt: Date.now() + 60_000
+      };
+      const claimedRoom: HarnessRoom = {
+        id: 'room-d51-m1',
+        hostId: 'u-guest-b',
+        hostEpoch: 2,
+        hostSeq: 0,
+        hostPubkey: null,
+        hostOnly: true,
+        playback: { op: 'pause', time: 0, playing: false, seq: 0, at: 1000 },
+        expiresAt: Date.now() + 60_000
+      };
+
+      const transportB = new LocalTransport(initialRoom.id);
+      const customMediaB = new MediaManager(transportB, { iceServers: [] });
+      const roomRef = { current: initialRoom as HarnessRoom | null };
+      const peersRef = { current: [] as Peer[] };
+      const hostOnlyRef = { current: true };
+      const observations: Array<{ source: string; hostId: string | undefined; verified: boolean }> = [];
+      let rt!: ReturnType<typeof wireRoomSessionRuntime>;
+
+      const origHandleUpdate = customMediaB.handleAuthorityUpdate.bind(customMediaB);
+      customMediaB.handleAuthorityUpdate = () => {
+        if (rt) {
+          observations.push({
+            source: 'handleAuthorityUpdate',
+            hostId: rt.authority.getRoom()?.hostId,
+            verified: rt.authority.isAuthorityVerified()
+          });
+        }
+        origHandleUpdate();
+      };
+
+      rt = wireRoomSessionRuntime({
+        roomId: initialRoom.id,
+        userId: 'u-guest-b',
+        initialRoom,
+        initialAuthorityVerified: true,
+        initialBaselineSeq: 0,
+        profile: { nickname: 'GuestB', avatar: '🦊' },
+        transport: transportB,
+        media: customMediaB,
+        roomRef,
+        peersRef,
+        hostOnlyRef,
+        isDisposed: () => false,
+        onRoomUpdated: (r) => {
+          if (rt) observations.push({ source: 'onRoomUpdated', hostId: r.hostId, verified: rt.authority.isAuthorityVerified() });
+        },
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: (v) => {
+          observations.push({ source: 'onAuthorityChange', hostId: rt?.authority.getRoom()?.hostId, verified: v });
+        },
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: () => {},
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: {
+          getRoom: async () => claimedRoom,
+          claimHost: async () => claimedRoom,
+          heartbeat: async () => {},
+          getHostKeyHandle: async () => kpB,
+          generateHostKeyHandle: async () => kpB,
+          registerHostPubKey: async () => { throw new Error('register failed'); },
+          updatePlayback: async () => claimedRoom
+        },
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 10, retryDelayMs: 10, maxRecoveryAttempts: 2 }
+      });
+
+      transportB.join({ userId: 'u-guest-b', nickname: 'GuestB', avatar: '🦊', joinedAt: 100 });
+      await new Promise((r) => setTimeout(r, 15));
+      observations.length = 0;
+
+      // Claim succeeds -> applyServerRoomSnapshot(claimedRoom, false) BEFORE registerHostPubKey fails
+      await rt.authority.attemptHostClaim();
+
+      assert.ok(observations.some((o) => o.source === 'onRoomUpdated' && o.hostId === 'u-guest-b'));
+      assert.equal(
+        observations.some((o) => o.hostId === 'u-guest-b' && o.verified === true),
+        false,
+        'Media/room callbacks must never observe verified=true alongside an unverified newly claimed hostId'
+      );
+
+      rt.cleanup();
+    });
+    section7eCompleted += 1;
+  });
+
+  check('Section 7e completed all D5 regression checks', () => {
+    assert.equal(section7eCompleted, EXPECTED_SECTION_7E_TESTS);
   });
 
   suiteCompleted = true;
