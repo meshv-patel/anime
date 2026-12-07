@@ -13,6 +13,18 @@ export default {
       fontFamily: {
         display: ['"Shippori Mincho"', 'serif'],
         sans: ['"Zen Maru Gothic"', 'system-ui', 'sans-serif']
+      },
+      boxShadow: {
+        shoji: 'var(--shadow-shoji)',
+        lantern: 'var(--shadow-lantern)',
+        modal: 'var(--shadow-modal)'
+      },
+      borderColor: {
+        shoji: 'var(--border-shoji)',
+        kumiko: 'var(--border-kumiko)'
+      },
+      borderRadius: {
+        pavilion: 'var(--radius-panel)'
       }
     }
   },

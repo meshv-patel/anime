@@ -48,38 +48,38 @@ const THEMES: Record<
   hinoki: {
     label: 'Hinoki (Cypress)',
     kanji: '檜',
-    bg: 'linear-gradient(135deg, #3d2a1c 0%, #291b12 100%)',
-    border: '#d4a373',
-    cord: '#ff5c5c',
-    text: '#f7ecdf',
-    sub: '#ffd793'
+    bg: 'linear-gradient(135deg, #FBF1DE 0%, #F3DEC0 100%)',
+    border: '#C89B63',
+    cord: '#D9534F',
+    text: '#343044',
+    sub: '#7C5324'
   },
   sakura: {
-    label: 'Sakura (Rosewood)',
+    label: 'Sakura (Blossom)',
     kanji: '桜',
-    bg: 'linear-gradient(135deg, #3d1c28 0%, #26111a 100%)',
-    border: '#ee80a6',
-    cord: '#ffb86b',
-    text: '#fff1f5',
-    sub: '#f4a6c0'
+    bg: 'linear-gradient(135deg, #FFF0F3 0%, #F9D9E2 100%)',
+    border: '#D97B9B',
+    cord: '#D97724',
+    text: '#343044',
+    sub: '#9E385D'
   },
   matsu: {
     label: 'Matsu (Pine)',
     kanji: '松',
-    bg: 'linear-gradient(135deg, #1b2e23 0%, #111e17 100%)',
-    border: '#52b788',
-    cord: '#ffd793',
-    text: '#e8f5e9',
-    sub: '#95d5b2'
+    bg: 'linear-gradient(135deg, #EDF6F0 0%, #D4E8DC 100%)',
+    border: '#639E7C',
+    cord: '#C49A3A',
+    text: '#243B2F',
+    sub: '#2C5E44'
   },
   kuro: {
-    label: 'Kuro (Lacquered)',
+    label: 'Kuro (Plum Accent)',
     kanji: '黒',
-    bg: 'linear-gradient(135deg, #1a1523 0%, #0d0a12 100%)',
-    border: '#ffb86b',
-    cord: '#df5a8b',
-    text: '#f7ecdf',
-    sub: '#ffb86b'
+    bg: 'linear-gradient(135deg, #3A344B 0%, #2B2639 100%)',
+    border: '#F4D98D',
+    cord: '#F6C6B8',
+    text: '#FFF4E8',
+    sub: '#F4D98D'
   }
 };
 
@@ -155,36 +155,42 @@ export function EmaPanel({
   };
 
   return (
-    <div className="flex h-full flex-col p-4 text-sm">
+    <div className="flex h-full flex-col bg-[#FFFAF4] p-4 text-sm text-[#343044]">
       {/* Header */}
-      <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
+      <div className="mb-4 flex items-center justify-between gap-2 border-b border-[#343044]/10 pb-3">
         <div>
-          <h2 className="flex items-center gap-2 font-display text-base font-extrabold text-paper">
-            <span className="text-lantern-300">Wishes (Ema)</span>
-            <span className="text-xs font-normal text-paper/60">Shared Board</span>
+          <h2 className="flex items-center gap-2 font-display text-base font-extrabold text-[#343044]">
+            <span>Wishes (Ema)</span>
+            <span className="rounded-full border border-[#343044]/12 bg-[#FFF4E8] px-2 py-0.5 font-sans text-[10px] font-bold text-[#56506B]">
+              Shared Board
+            </span>
           </h2>
-          <p className="text-[11px] text-paper/50">Wooden plaques where everyone in the room leaves wishes and messages</p>
+          <p className="mt-0.5 text-[11px] text-[#56506B]">
+            Wooden plaques where everyone leaves wishes and messages
+          </p>
         </div>
 
         <div className="flex items-center gap-2">
           {onReload && (
             <button
+              type="button"
               onClick={handleManualRefresh}
-              className="icon-btn !p-1.5 text-paper/60 hover:text-paper"
+              className="icon-btn min-h-[36px] min-w-[36px] border border-[#343044]/15 bg-[#FFF4E8] !p-1.5 text-[#343044] hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
               title="Refresh wish plaques from database"
               aria-label="Refresh wish plaques"
               disabled={refreshing}
             >
-              <RotateCw size={14} className={refreshing ? 'animate-spin' : ''} />
+              <RotateCw size={14} className={refreshing ? 'animate-spin motion-reduce:animate-none' : ''} aria-hidden="true" />
             </button>
           )}
           {!isComposing && (
             <button
+              type="button"
               onClick={() => setIsComposing(true)}
-              className="btn-lantern !px-3 !py-1.5 text-xs font-bold"
+              className="btn min-h-[36px] bg-[#343044] !px-3.5 !py-1.5 text-xs font-extrabold text-[#FFF4E8] shadow-md hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
               aria-label="Write a new wish plaque"
             >
-              <Plus size={14} />
+              <Plus size={14} className="text-[#F4D98D]" aria-hidden="true" />
               <span>Hang Wish Plaque</span>
             </button>
           )}
@@ -192,15 +198,15 @@ export function EmaPanel({
       </div>
 
       {activeError && (
-        <div className="mb-3 flex items-center gap-2 rounded-2xl bg-sakura-500/20 p-3 text-xs text-sakura-200" role="alert">
-          <AlertCircle size={15} />
+        <div className="mb-3 flex items-center gap-2 rounded-2xl border border-[#F6C6B8] bg-[#F6C6B8]/35 p-3 text-xs font-medium text-[#9F3A38]" role="alert">
+          <AlertCircle size={15} className="shrink-0" aria-hidden="true" />
           <span>{activeError}</span>
         </div>
       )}
 
       {success && (
-        <div className="mb-3 flex items-center gap-2 rounded-2xl bg-emerald-500/20 p-3 text-xs text-emerald-300" role="status">
-          <Check size={15} />
+        <div className="mb-3 flex items-center gap-2 rounded-2xl border border-[#343044]/10 bg-[#C9DCD2]/60 p-3 text-xs font-medium text-[#1F4B38]" role="status">
+          <Check size={15} className="shrink-0" aria-hidden="true" />
           <span>{success}</span>
         </div>
       )}
@@ -209,19 +215,19 @@ export function EmaPanel({
       {isComposing && (
         <form
           onSubmit={handleSubmit}
-          className="mb-4 space-y-3 rounded-3xl border border-white/15 bg-white/5 p-4 shadow-xl backdrop-blur-md"
+          className="mb-4 space-y-3 rounded-2xl border border-[#343044]/12 bg-[#FFF4E8] p-4 shadow-sm"
         >
           <div className="flex items-center justify-between">
-            <span className="font-display text-xs font-bold text-lantern-300">
+            <span className="font-display text-xs font-bold text-[#343044]">
               Write a Wish Plaque
             </span>
             <button
               type="button"
               onClick={() => setIsComposing(false)}
-              className="text-paper/40 hover:text-paper"
+              className="grid h-7 w-7 place-items-center rounded-full text-[#56506B] transition hover:bg-[#343044]/10 hover:text-[#343044] focus-visible:outline-2 focus-visible:outline-[#343044]"
               aria-label="Close composer"
             >
-              <X size={16} />
+              <X size={15} aria-hidden="true" />
             </button>
           </div>
 
@@ -236,13 +242,13 @@ export function EmaPanel({
                   key={cat}
                   type="button"
                   onClick={() => setCategory(cat)}
-                  className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold transition ${
+                  className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
                     isSelected
-                      ? 'bg-lantern-400 text-ink-950 shadow-sm'
-                      : 'bg-white/5 text-paper/60 hover:bg-white/10 hover:text-paper'
+                      ? 'border-[#343044] bg-[#343044] text-[#FFF4E8] shadow-sm'
+                      : 'border-[#343044]/12 bg-[#FFFAF4] text-[#56506B] hover:border-[#343044]/30 hover:text-[#343044]'
                   }`}
                 >
-                  <Icon size={12} />
+                  <Icon size={12} aria-hidden="true" />
                   <span>{c.label}</span>
                 </button>
               );
@@ -252,7 +258,7 @@ export function EmaPanel({
           {/* Message Textarea */}
           <div className="relative">
             <textarea
-              className="field h-24 resize-none !py-2.5 text-xs leading-relaxed placeholder:text-paper/40"
+              className="field h-24 resize-none bg-[#FFFAF4] !py-2.5 text-xs leading-relaxed"
               placeholder="Write your wish, dream, or message for everyone..."
               maxLength={280}
               value={message}
@@ -262,7 +268,7 @@ export function EmaPanel({
             />
             <span
               className={`absolute bottom-2 right-3 text-[10px] tabular-nums ${
-                message.length > 260 ? 'text-sakura-300' : 'text-paper/40'
+                message.length > 260 ? 'text-[#9F3A38]' : 'text-[#56506B]'
               }`}
             >
               {message.length}/280
@@ -271,7 +277,7 @@ export function EmaPanel({
 
           {/* Wooden Plaque Finish (Theme) Selector */}
           <div>
-            <span className="block text-[11px] font-bold text-paper/70 mb-1.5">Wood Finish</span>
+            <span className="mb-1.5 block text-[11px] font-bold text-[#343044]">Wood Finish</span>
             <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Select wooden plaque theme">
               {(Object.keys(THEMES) as EmaTheme[]).map((tKey) => {
                 const t = THEMES[tKey];
@@ -283,17 +289,17 @@ export function EmaPanel({
                     onClick={() => setTheme(tKey)}
                     role="radio"
                     aria-checked={isSelected}
-                    className={`flex items-center gap-2 rounded-xl border p-2 text-left transition ${
+                    className={`flex min-h-[36px] items-center gap-2 rounded-xl border p-2 text-left transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
                       isSelected
-                        ? 'border-lantern-400/80 bg-white/15 ring-1 ring-lantern-400/50'
-                        : 'border-white/10 bg-white/5 hover:border-white/20 hover:bg-white/10'
+                        ? 'border-[#343044] bg-[#F4D98D]/45 ring-1 ring-[#343044]/35'
+                        : 'border-[#343044]/12 bg-[#FFFAF4] hover:border-[#343044]/30'
                     }`}
                   >
                     <span
-                      className="h-4 w-4 rounded-full border border-white/30"
+                      className="h-4 w-4 shrink-0 rounded-full border border-[#343044]/25"
                       style={{ background: t.bg }}
                     />
-                    <span className="text-xs font-bold text-paper">
+                    <span className="text-xs font-bold text-[#343044]">
                       {t.label.split(' ')[0]}
                     </span>
                   </button>
@@ -307,14 +313,14 @@ export function EmaPanel({
             <button
               type="submit"
               disabled={!isValid || busy}
-              className="btn-lantern flex-1 !py-2.5 text-xs font-bold"
+              className="btn min-h-[38px] flex-1 bg-[#343044] !py-2 text-xs font-extrabold text-[#FFF4E8] hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
               {busy ? 'Hanging...' : 'Hang Wish Plaque'}
             </button>
             <button
               type="button"
               onClick={() => setIsComposing(false)}
-              className="btn-ghost !px-3 text-xs"
+              className="btn min-h-[38px] border border-[#343044]/15 bg-[#FFFAF4] !px-3.5 text-xs font-bold text-[#343044] hover:bg-[#F6C6B8]/35"
             >
               Cancel
             </button>
@@ -323,53 +329,55 @@ export function EmaPanel({
       )}
 
       {/* Plaques List / Empty State */}
-      <div className="flex-1 space-y-4 overflow-y-auto pr-1">
+      <div className="flex-1 space-y-3.5 overflow-y-auto pr-1">
         {items.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-10 text-center">
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] px-4 py-10 text-center">
             {/* Traditional Shrine Ema Illustration */}
             <div className="relative mb-3 flex h-20 w-24 items-center justify-center">
-              <svg viewBox="0 0 96 80" className="h-full w-full drop-shadow-md" fill="none">
+              <svg viewBox="0 0 96 80" className="h-full w-full drop-shadow-sm" fill="none">
                 {/* Red hanging cord */}
-                <path d="M48 2 C44 8, 48 16, 48 20" stroke="#df5a8b" strokeWidth="2.5" strokeLinecap="round" />
-                <circle cx="48" cy="20" r="3.5" fill="#ffd793" />
+                <path d="M48 2 C44 8, 48 16, 48 20" stroke="#D97B9B" strokeWidth="2.5" strokeLinecap="round" />
+                <circle cx="48" cy="20" r="3.5" fill="#F4D98D" />
                 {/* Pentagonal Ema plaque silhouette */}
                 <path
                   d="M48 10 L88 28 L84 76 L12 76 L8 28 Z"
-                  fill="#3d2a1c"
-                  stroke="#d4a373"
+                  fill="#FBF1DE"
+                  stroke="#C89B63"
                   strokeWidth="2"
                   strokeLinejoin="round"
                 />
-                <circle cx="48" cy="22" r="3" fill="#140e1b" />
+                <circle cx="48" cy="22" r="3" fill="#343044" />
                 {/* Kanji '願' on illustration */}
-                <text x="48" y="52" fill="#ffd793" fontSize="16" fontFamily="Shippori Mincho, serif" textAnchor="middle" fontWeight="bold">
+                <text x="48" y="52" fill="#343044" fontSize="16" fontFamily="Shippori Mincho, serif" textAnchor="middle" fontWeight="bold">
                   願
                 </text>
               </svg>
             </div>
-            <h3 className="font-display text-sm font-bold text-paper">
+            <h3 className="font-display text-sm font-bold text-[#343044]">
               No wishes on the board yet
             </h3>
-            <p className="mt-1 max-w-xs text-xs text-paper/50">
+            <p className="mt-1 max-w-xs text-xs text-[#56506B]">
               Hang the first wooden plaque with a wish, goal, or message for everyone watching together.
             </p>
-            <div className="mt-4 flex items-center gap-2">
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               {!isComposing && (
                 <button
+                  type="button"
                   onClick={() => setIsComposing(true)}
-                  className="btn-lantern !px-4 !py-2 text-xs font-bold"
+                  className="btn min-h-[38px] bg-[#343044] !px-4 !py-2 text-xs font-extrabold text-[#FFF4E8] hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
                 >
                   Write First Wish
                 </button>
               )}
               {onReload && (
                 <button
+                  type="button"
                   onClick={handleManualRefresh}
-                  className="btn-ghost flex items-center gap-1.5 !px-3 !py-2 text-xs"
+                  className="btn min-h-[38px] flex items-center gap-1.5 border border-[#343044]/15 bg-[#FFFAF4] !px-3.5 !py-2 text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45"
                   title="Check for newly added wishes"
                   disabled={refreshing}
                 >
-                  <RotateCw size={13} className={refreshing ? 'animate-spin' : ''} />
+                  <RotateCw size={13} className={refreshing ? 'animate-spin motion-reduce:animate-none' : ''} aria-hidden="true" />
                   <span>Refresh Board</span>
                 </button>
               )}
@@ -390,21 +398,21 @@ export function EmaPanel({
             return (
               <div
                 key={item.id}
-                className="relative overflow-hidden rounded-2xl border p-4 shadow-lg transition-transform hover:-translate-y-0.5"
+                className="relative overflow-hidden rounded-2xl border p-4 shadow-sm transition-transform hover:-translate-y-0.5 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
                 style={{
                   background: t.bg,
-                  borderColor: `${t.border}40`,
+                  borderColor: `${t.border}66`,
                   color: t.text
                 }}
               >
                 {/* Top Cord and Peg hole visual */}
-                <div className="mb-2 flex items-center justify-between border-b pb-2" style={{ borderColor: `${t.border}25` }}>
+                <div className="mb-2 flex items-center justify-between border-b pb-2" style={{ borderColor: `${t.border}40` }}>
                   <div className="flex items-center gap-2">
                     <span
-                      className="flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold"
-                      style={{ background: `${t.border}25`, color: t.sub }}
+                      className="flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold"
+                      style={{ background: `${t.border}28`, color: t.sub }}
                     >
-                      <CategoryIcon size={11} />
+                      <CategoryIcon size={11} aria-hidden="true" />
                       <span>{c.label}</span>
                     </span>
                   </div>
@@ -412,25 +420,26 @@ export function EmaPanel({
                   {/* Delete button (Author only) */}
                   {canDelete && (
                     <button
+                      type="button"
                       onClick={() => handleDelete(item.id)}
-                      className="text-white/40 hover:text-sakura-300 transition-colors"
+                      className="grid h-7 w-7 place-items-center rounded-full opacity-60 transition hover:bg-black/10 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-[#343044]"
                       title="Remove this wish"
                       aria-label="Remove this wish"
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={13} aria-hidden="true" />
                     </button>
                   )}
                 </div>
 
                 {/* Ema Wish Message */}
-                <p className="font-sans text-xs leading-relaxed break-words whitespace-pre-wrap py-1">
+                <p className="py-1 font-sans text-xs leading-relaxed break-words whitespace-pre-wrap">
                   {item.message}
                 </p>
 
                 {/* Footer Signature & Date */}
-                <div className="mt-3 flex items-center justify-between text-[11px] opacity-75 border-t pt-2" style={{ borderColor: `${t.border}20` }}>
+                <div className="mt-3 flex items-center justify-between border-t pt-2 text-[11px] opacity-85" style={{ borderColor: `${t.border}36` }}>
                   <span className="font-mono text-[10px]">{dateFormatted}</span>
-                  <span className="font-display font-bold text-xs" style={{ color: t.sub }}>
+                  <span className="font-display text-xs font-bold" style={{ color: t.sub }}>
                     — {item.authorNickname}
                   </span>
                 </div>

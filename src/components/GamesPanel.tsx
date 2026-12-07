@@ -19,28 +19,38 @@ export function GamesPanel(props: GamesPanelProps) {
   const [activeTab, setActiveTab] = useState<'bingo' | 'predictions'>('bingo');
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col bg-[#FFFAF4]">
       {/* Sub-tab Navigation */}
-      <div className="flex border-b border-white/10 bg-black/20 p-2 gap-2">
-        <button
-          type="button"
-          onClick={() => setActiveTab('bingo')}
-          className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition ${
-            activeTab === 'bingo' ? 'bg-lantern-400 text-ink-950 shadow-sm' : 'text-paper/70 hover:bg-white/5'
-          }`}
-        >
-          <Dices size={15} /> Anime Bingo
-        </button>
+      <div className="border-b border-[#343044]/10 bg-[#FFF4E8] p-2">
+        <div className="flex gap-1.5 rounded-2xl border border-[#343044]/10 bg-[#FFFAF4] p-1" role="group" aria-label="Mini-games">
+          <button
+            type="button"
+            aria-pressed={activeTab === 'bingo'}
+            onClick={() => setActiveTab('bingo')}
+            className={`flex min-h-[36px] flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
+              activeTab === 'bingo'
+                ? 'bg-[#343044] text-[#FFF4E8] shadow-sm'
+                : 'text-[#56506B] hover:bg-[#343044]/8 hover:text-[#343044]'
+            }`}
+          >
+            <Dices size={15} aria-hidden="true" />
+            <span>Anime Bingo</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('predictions')}
-          className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition ${
-            activeTab === 'predictions' ? 'bg-lantern-400 text-ink-950 shadow-sm' : 'text-paper/70 hover:bg-white/5'
-          }`}
-        >
-          <Trophy size={15} /> Predictions
-        </button>
+          <button
+            type="button"
+            aria-pressed={activeTab === 'predictions'}
+            onClick={() => setActiveTab('predictions')}
+            className={`flex min-h-[36px] flex-1 items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
+              activeTab === 'predictions'
+                ? 'bg-[#343044] text-[#FFF4E8] shadow-sm'
+                : 'text-[#56506B] hover:bg-[#343044]/8 hover:text-[#343044]'
+            }`}
+          >
+            <Trophy size={15} aria-hidden="true" />
+            <span>Predictions</span>
+          </button>
+        </div>
       </div>
 
       {/* Tab Contents */}

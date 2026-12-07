@@ -174,10 +174,10 @@ export function SeasonalAtmosphere({ paused = false }: { paused?: boolean }) {
             >
               <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full">
                 {/* Delicate snowflake dot with soft crystalline cross */}
-                <circle cx="8" cy="8" r="4" fill="#ffffff" fillOpacity="0.85" />
-                <circle cx="8" cy="8" r="7" fill="#b0c4de" fillOpacity="0.25" />
-                <line x1="8" y1="1" x2="8" y2="15" stroke="#ffffff" strokeWidth="1" strokeLinecap="round" strokeOpacity="0.7" />
-                <line x1="1" y1="8" x2="15" y2="8" stroke="#ffffff" strokeWidth="1" strokeLinecap="round" strokeOpacity="0.7" />
+                <circle cx="8" cy="8" r="4" fill="#9fb6d1" fillOpacity="0.85" />
+                <circle cx="8" cy="8" r="7" fill="#b0c4de" fillOpacity="0.3" />
+                <line x1="8" y1="1" x2="8" y2="15" stroke="#7894b8" strokeWidth="1" strokeLinecap="round" strokeOpacity="0.7" />
+                <line x1="1" y1="8" x2="15" y2="8" stroke="#7894b8" strokeWidth="1" strokeLinecap="round" strokeOpacity="0.7" />
               </svg>
             </div>
           ))}

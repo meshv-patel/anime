@@ -24,6 +24,21 @@ import {
 
 const fmt = (s: number) => { const t = Math.floor(s); const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), x = t % 60; return `${h ? h + ':' + String(m).padStart(2, '0') : m}:${String(x).padStart(2, '0')}`; };
 
+const WATCH_STATUS_STYLES: Record<WatchItem['status'], { card: string; select: string }> = {
+  planned: {
+    card: 'border-[#343044]/12 bg-[#FFF4E8]',
+    select: 'border-[#343044]/15 bg-[#D9D0F0]/55 text-[#343044]',
+  },
+  watching: {
+    card: 'border-[#343044]/12 bg-[#FFF4E8]',
+    select: 'border-[#343044]/15 bg-[#C9DCD2]/70 text-[#1F4B38]',
+  },
+  done: {
+    card: 'border-[#343044]/12 bg-[#FFF4E8]',
+    select: 'border-[#343044]/15 bg-[#F4D98D]/65 text-[#343044]',
+  },
+};
+
 export function WatchlistPanel({ items, error, onAdd, onUpdate, onRemove }: { items: WatchItem[]; error: string; onAdd(t: string): Promise<void> | void; onUpdate(id: string, p: Partial<Pick<WatchItem, 'status' | 'progress'>>): Promise<void> | void; onRemove(id: string): Promise<void> | void }) {
   const [t, setT] = useState('');
   const [saving, setSaving] = useState(false);
@@ -59,26 +74,89 @@ export function WatchlistPanel({ items, error, onAdd, onUpdate, onRemove }: { it
   };
 
   return (
-    <div className="space-y-3 p-4">
+    <div className="space-y-3.5 p-4">
       <div className="flex gap-2">
-        <input className="field py-2.5" placeholder="Add an anime" aria-label="Anime title" value={t} maxLength={120} onChange={(e) => setT(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void add()} />
-        <button className="icon-btn" disabled={!t.trim() || saving} onClick={() => void add()} aria-label="Add to watchlist"><Plus size={18} /></button>
+        <input
+          className="field min-h-[42px] py-2 text-sm"
+          placeholder="Add an anime to the queue…"
+          aria-label="Anime title"
+          value={t}
+          maxLength={120}
+          onChange={(e) => setT(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && void add()}
+        />
+        <button
+          type="button"
+          className="icon-btn min-h-[42px] min-w-[42px] shrink-0 bg-[#343044] text-[#FFF4E8] shadow-md hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
+          disabled={!t.trim() || saving}
+          onClick={() => void add()}
+          aria-label="Add to watchlist"
+          title="Add to watchlist"
+        >
+          <Plus size={18} aria-hidden="true" />
+        </button>
       </div>
-      {error && <p role="alert" className="text-xs text-sakura-300">{formatUserFriendlyError(error)}</p>}
-      {items.length === 0 && <p className="py-6 text-center text-sm text-paper/50">Nothing here yet. Add the first show you want to watch together.</p>}
-      <ul className="space-y-2">
-        {items.map((w) => (
-          <li key={w.id} className="rounded-2xl bg-white/5 p-3">
-            <div className="flex items-start justify-between gap-2"><p className="break-words text-sm font-bold">{w.title}</p><button className="text-paper/40 hover:text-sakura-300" onClick={() => void handleRemove(w.id)} aria-label={`Remove ${w.title}`}><Trash2 size={15} /></button></div>
-            <div className="mt-2 flex items-center gap-2 text-xs">
-              <select className="rounded-lg bg-ink-900 px-2 py-1" value={w.status} aria-label="Status" onChange={(e) => void handleUpdate(w.id, { status: e.target.value as WatchItem['status'] })}><option value="planned">Planned</option><option value="watching">Watching</option><option value="done">Finished</option></select>
-              <span className="ml-auto text-paper/60">Episode</span>
-              <button className="icon-btn !h-7 !w-7" aria-label="Previous episode" onClick={() => void handleUpdate(w.id, { progress: Math.max(0, w.progress - 1) })}>−</button>
-              <span className="w-6 text-center font-bold tabular-nums">{w.progress}</span>
-              <button className="icon-btn !h-7 !w-7" aria-label="Next episode" onClick={() => void handleUpdate(w.id, { progress: w.progress + 1 })}>+</button>
-            </div>
-          </li>
-        ))}
+      {error && (
+        <p role="alert" className="rounded-xl border border-[#F6C6B8] bg-[#F6C6B8]/35 px-3 py-2 text-xs font-medium text-[#9F3A38]">
+          {formatUserFriendlyError(error)}
+        </p>
+      )}
+      {items.length === 0 && (
+        <div className="rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] px-4 py-8 text-center">
+          <p className="text-sm font-bold text-[#343044]">Watchlist is empty</p>
+          <p className="mt-1 text-xs text-[#56506B]">Nothing here yet. Add the first show you want to watch together.</p>
+        </div>
+      )}
+      <ul className="space-y-2.5">
+        {items.map((w) => {
+          const st = WATCH_STATUS_STYLES[w.status] ?? WATCH_STATUS_STYLES.planned;
+          return (
+            <li key={w.id} className={`rounded-2xl border p-3.5 transition ${st.card}`}>
+              <div className="flex items-start justify-between gap-2">
+                <p className="break-words font-display text-sm font-bold text-[#343044]">{w.title}</p>
+                <button
+                  type="button"
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[#56506B] transition hover:bg-[#F6C6B8]/45 hover:text-[#9F3A38] focus-visible:outline-2 focus-visible:outline-[#343044]"
+                  onClick={() => void handleRemove(w.id)}
+                  aria-label={`Remove ${w.title}`}
+                  title={`Remove ${w.title}`}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  className={`min-h-[32px] rounded-full border px-2.5 py-1 text-xs font-bold focus:outline-none focus-visible:outline-2 focus-visible:outline-[#343044] ${st.select}`}
+                  value={w.status}
+                  aria-label="Status"
+                  onChange={(e) => void handleUpdate(w.id, { status: e.target.value as WatchItem['status'] })}
+                >
+                  <option value="planned" className="bg-[#FFFAF4] text-[#343044]">Planned</option>
+                  <option value="watching" className="bg-[#FFFAF4] text-[#343044]">Watching</option>
+                  <option value="done" className="bg-[#FFFAF4] text-[#343044]">Finished</option>
+                </select>
+                <span className="ml-auto text-[#56506B]">Ep</span>
+                <button
+                  type="button"
+                  className="grid h-8 w-8 place-items-center rounded-full border border-[#343044]/15 bg-[#FFFAF4] text-sm font-bold text-[#343044] transition hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
+                  aria-label="Previous episode"
+                  onClick={() => void handleUpdate(w.id, { progress: Math.max(0, w.progress - 1) })}
+                >
+                  −
+                </button>
+                <span className="w-7 text-center font-bold tabular-nums text-[#343044]">{w.progress}</span>
+                <button
+                  type="button"
+                  className="grid h-8 w-8 place-items-center rounded-full border border-[#343044]/15 bg-[#FFFAF4] text-sm font-bold text-[#343044] transition hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
+                  aria-label="Next episode"
+                  onClick={() => void handleUpdate(w.id, { progress: w.progress + 1 })}
+                >
+                  +
+                </button>
+              </div>
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
@@ -112,17 +190,69 @@ export function MomentsPanel({ items, error, canSeek, hasVideo, onSave, onSeek, 
   };
 
   return (
-    <div className="space-y-3 p-4">
-      <div className="flex gap-2"><input className="field py-2.5" placeholder="Note for this moment (optional)" aria-label="Moment note" maxLength={200} value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void handleSave()} />
-        <button className="btn-lantern !px-4" disabled={saving} onClick={() => void handleSave()}><Bookmark size={16} /> {saving ? 'Saving…' : 'Save'}</button></div>
-      {error && <p role="alert" className="text-xs text-sakura-300">{formatUserFriendlyError(error)}</p>}
-      {items.length === 0 && <p className="py-6 text-center text-sm text-paper/50">Save a timestamp when something unforgettable happens.</p>}
-      <ul className="space-y-2">
+    <div className="space-y-3.5 p-4">
+      <div className="flex gap-2">
+        <input
+          className="field min-h-[42px] py-2 text-sm"
+          placeholder="Note for this moment (optional)"
+          aria-label="Moment note"
+          maxLength={200}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && void handleSave()}
+        />
+        <button
+          type="button"
+          className="btn min-h-[42px] shrink-0 bg-[#343044] !px-4 text-xs font-extrabold text-[#FFF4E8] shadow-md hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
+          disabled={saving}
+          onClick={() => void handleSave()}
+        >
+          <Bookmark size={15} className="text-[#F4D98D]" aria-hidden="true" />
+          <span>{saving ? 'Saving…' : 'Save'}</span>
+        </button>
+      </div>
+      {!hasVideo && (
+        <p className="text-[11px] text-[#56506B]">
+          Load a direct MP4/HLS video or local file to capture exact timestamps automatically.
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="rounded-xl border border-[#F6C6B8] bg-[#F6C6B8]/35 px-3 py-2 text-xs font-medium text-[#9F3A38]">
+          {formatUserFriendlyError(error)}
+        </p>
+      )}
+      {items.length === 0 && (
+        <div className="rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] px-4 py-8 text-center">
+          <Bookmark size={20} className="mx-auto mb-2 text-[#946200]" aria-hidden="true" />
+          <p className="text-sm font-bold text-[#343044]">No saved moments yet</p>
+          <p className="mt-1 text-xs text-[#56506B]">Save a timestamp when something unforgettable happens.</p>
+        </div>
+      )}
+      <ul className="space-y-2.5">
         {items.map((m) => (
-          <li key={m.id} className="flex items-center gap-2 rounded-2xl bg-white/5 p-3">
-            <button className="rounded-full bg-lantern-400/20 px-3 py-1 text-xs font-bold tabular-nums text-lantern-300 disabled:opacity-40" disabled={!canSeek} title={canSeek ? 'Jump everyone to this moment' : 'Only the host can seek'} onClick={() => onSeek(m.position)}>{fmt(m.position)}</button>
-            <div className="min-w-0 flex-1"><p className="truncate text-sm">{m.note || 'Memorable moment'}</p><p className="truncate text-xs text-paper/50">{m.sourceTitle}</p></div>
-            <button className="text-paper/40 hover:text-sakura-300" onClick={() => void handleRemove(m.id)} aria-label="Delete moment"><Trash2 size={15} /></button>
+          <li key={m.id} className="flex items-center gap-2.5 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3 transition hover:border-[#343044]/25">
+            <button
+              type="button"
+              className="min-h-[32px] shrink-0 rounded-full border border-[#343044]/15 bg-[#F4D98D]/65 px-3 py-1 font-mono text-xs font-bold tabular-nums text-[#343044] transition hover:bg-[#F4D98D] focus-visible:outline-2 focus-visible:outline-[#343044] disabled:opacity-45"
+              disabled={!canSeek}
+              title={canSeek ? 'Jump everyone to this moment' : 'Only the host can seek'}
+              onClick={() => onSeek(m.position)}
+            >
+              {fmt(m.position)}
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-semibold text-[#343044]">{m.note || 'Memorable moment'}</p>
+              {m.sourceTitle && <p className="truncate text-xs text-[#56506B]">{m.sourceTitle}</p>}
+            </div>
+            <button
+              type="button"
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[#56506B] transition hover:bg-[#F6C6B8]/45 hover:text-[#9F3A38] focus-visible:outline-2 focus-visible:outline-[#343044]"
+              onClick={() => void handleRemove(m.id)}
+              aria-label="Delete moment"
+              title="Delete moment"
+            >
+              <Trash2 size={14} aria-hidden="true" />
+            </button>
           </li>
         ))}
       </ul>
@@ -257,18 +387,18 @@ export function RoomPanel(p: RoomPanelProps) {
   };
 
   return (
-    <div className="space-y-5 p-4 text-sm">
-      <section className="space-y-2.5">
+    <div className="space-y-4 p-4 text-sm">
+      <section className="space-y-3 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="font-bold">Invite &amp; Room Link</h3>
+          <h3 className="font-display font-bold text-[#343044]">Invite &amp; Room Link</h3>
           {p.onOpenInvite && (
             <button
               type="button"
               onClick={p.onOpenInvite}
               data-roompanel-action="open-qr"
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-lantern-400/35 bg-lantern-400/10 px-3 py-1 text-xs font-bold text-lantern-200 transition hover:bg-lantern-400/20"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[#343044]/15 bg-[#FFFAF4] px-3 py-1 text-xs font-bold text-[#343044] transition hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
-              <QrCode size={13} />
+              <QrCode size={13} aria-hidden="true" />
               <span>QR &amp; Share</span>
             </button>
           )}
@@ -278,33 +408,33 @@ export function RoomPanel(p: RoomPanelProps) {
           <input
             ref={linkInputRef}
             readOnly
-            className="field min-h-[44px] py-2 font-mono text-xs"
+            className="field min-h-[42px] py-2 font-mono text-xs bg-[#FFFAF4]"
             value={p.inviteUrl}
             aria-label="Invitation link"
             onFocus={(e) => selectReadonlyInput(e.currentTarget)}
           />
           <button
             type="button"
-            className="btn-lantern min-h-[44px] shrink-0 !px-4"
+            className="btn min-h-[42px] shrink-0 bg-[#343044] !px-4 text-xs font-extrabold text-[#FFF4E8] shadow-md hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
             onClick={() => void copy()}
             data-roompanel-action="copy-link"
           >
-            {copyState === 'copied' ? <Check size={16} /> : <Copy size={16} />}
+            {copyState === 'copied' ? <Check size={15} className="text-[#C9DCD2]" aria-hidden="true" /> : <Copy size={15} className="text-[#F4D98D]" aria-hidden="true" />}
             <span>{copyState === 'copied' ? 'Copied' : 'Copy'}</span>
           </button>
         </div>
 
         {copyState === 'failed' && (
-          <p role="status" className="text-xs text-sakura-300">
+          <p role="status" className="text-xs font-medium text-[#9F3A38]">
             Could not copy automatically. Select the highlighted link above to copy it manually.
           </p>
         )}
 
         {resolvedRoomId && (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#343044]/10 bg-[#FFFAF4] px-3 py-2.5">
             <div className="min-w-0 flex-1">
-              <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-paper/55">
-                <Hash size={11} /> Room Code
+              <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#56506B]">
+                <Hash size={11} className="text-[#343044]" aria-hidden="true" /> Room Code
               </span>
               {codeCopyState === 'failed' ? (
                 <input
@@ -316,7 +446,7 @@ export function RoomPanel(p: RoomPanelProps) {
                   className="field mt-1 min-h-[36px] py-1 font-mono text-[11px]"
                 />
               ) : (
-                <p data-roompanel-room-code="true" className="truncate font-mono text-xs font-semibold text-lantern-200" title={resolvedRoomId}>
+                <p data-roompanel-room-code="true" className="truncate font-mono text-xs font-bold text-[#343044]" title={resolvedRoomId}>
                   {formatRoomCodeDisplay(resolvedRoomId)}
                 </p>
               )}
@@ -325,16 +455,16 @@ export function RoomPanel(p: RoomPanelProps) {
               type="button"
               onClick={() => void copyRoomCode()}
               data-roompanel-action="copy-code"
-              className="btn-ghost min-h-[36px] shrink-0 !px-3 !py-1.5 text-xs"
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border border-[#343044]/15 bg-[#FFF4E8] px-3 py-1.5 text-xs font-bold text-[#343044] transition hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
-              {codeCopyState === 'copied' ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
+              {codeCopyState === 'copied' ? <Check size={13} className="text-[#1F4B38]" aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
               <span>{codeCopyState === 'copied' ? 'Copied' : 'Copy Code'}</span>
             </button>
           </div>
         )}
 
         {codeCopyState === 'failed' && (
-          <p role="status" className="text-xs text-sakura-300">
+          <p role="status" className="text-xs font-medium text-[#9F3A38]">
             Could not copy code automatically. Select the room code above manually.
           </p>
         )}
@@ -345,9 +475,9 @@ export function RoomPanel(p: RoomPanelProps) {
               type="button"
               onClick={shareFromPanel}
               data-roompanel-action="native-share"
-              className="btn-ghost min-h-[44px] flex-1 !px-3 !py-2 text-xs"
+              className="btn min-h-[40px] flex-1 border border-[#343044]/15 bg-[#FFFAF4] !px-3 !py-2 text-xs font-bold text-[#343044] hover:bg-[#F6C6B8]/35 focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
-              <Share2 size={14} className="text-sakura-300" />
+              <Share2 size={14} className="text-[#9F3A38]" aria-hidden="true" />
               <span>Share via Apps</span>
             </button>
           )}
@@ -356,39 +486,55 @@ export function RoomPanel(p: RoomPanelProps) {
               type="button"
               onClick={p.onOpenInvite}
               data-roompanel-action="open-invite-modal"
-              className="btn-ghost min-h-[44px] flex-1 !px-3 !py-2 text-xs"
+              className="btn min-h-[40px] flex-1 border border-[#343044]/15 bg-[#FFFAF4] !px-3 !py-2 text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
-              <QrCode size={14} className="text-lantern-300" />
+              <QrCode size={14} className="text-[#946200]" aria-hidden="true" />
               <span>Show QR Code</span>
             </button>
           )}
         </div>
 
-        <p className="text-xs text-paper/55">
+        <p className="text-xs text-[#56506B]">
           Up to {p.maxParticipants} people{expiry ? ` · ${expiry.label.toLowerCase()}` : ''}
           {p.demo ? ' · demo links only work in this browser' : ''}
         </p>
       </section>
-      <section>
-        <h3 className="font-bold">In the room ({p.peers.length})</h3>
-        {transferError && <p role="alert" className="mt-2 rounded-xl bg-sakura-500/20 px-3 py-2 text-xs text-sakura-200">{transferError}</p>}
-        <ul className="mt-2 space-y-2">
+
+      <section className="rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5">
+        <h3 className="font-display font-bold text-[#343044]">In the room ({p.peers.length})</h3>
+        {transferError && (
+          <p role="alert" className="mt-2 rounded-xl border border-[#F6C6B8] bg-[#F6C6B8]/35 px-3 py-2 text-xs font-medium text-[#9F3A38]">
+            {transferError}
+          </p>
+        )}
+        <ul className="mt-2.5 space-y-2">
           {p.peers.map((x) => (
-            <li key={x.clientId} className="flex flex-wrap items-center gap-2"><Avatar value={x.avatar} size={32} /><span className="flex-1 truncate">{x.nickname}{x.clientId === p.myClientId && ' (you)'}</span>
-              {x.userId === p.hostId && <span className="flex items-center gap-1 rounded-full bg-lantern-400/20 px-2 py-0.5 text-xs font-bold text-lantern-300"><Crown size={12} /> Host</span>}
+            <li key={x.clientId} className="flex flex-wrap items-center gap-2 rounded-xl border border-[#343044]/10 bg-[#FFFAF4] px-3 py-2">
+              <Avatar value={x.avatar} size={30} />
+              <span className="min-w-0 flex-1 truncate font-semibold text-[#343044]">
+                {x.nickname}
+                {x.clientId === p.myClientId && <span className="ml-1.5 text-xs font-semibold text-[#1F4B38]">(you)</span>}
+              </span>
+              {x.userId === p.hostId && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#F4D98D] px-2.5 py-0.5 text-xs font-bold text-[#343044]">
+                  <Crown size={12} aria-hidden="true" /> Host
+                </span>
+              )}
               {p.isHost && x.userId !== p.hostId && (
                 confirmTransferId === x.clientId ? (
                   <div className="flex items-center gap-1.5">
                     <button
+                      type="button"
                       disabled={transferring}
-                      className="rounded-full bg-lantern-400 px-3 py-1 text-xs font-bold text-ink-950 hover:bg-lantern-300 disabled:opacity-50"
+                      className="rounded-full bg-[#343044] px-3 py-1 text-xs font-bold text-[#FFF4E8] hover:bg-[#46415c] disabled:opacity-50"
                       onClick={() => void handleConfirmTransfer(x)}
                     >
                       {transferring ? 'Transferring…' : 'Confirm'}
                     </button>
                     <button
+                      type="button"
                       disabled={transferring}
-                      className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-paper/80 hover:bg-white/20"
+                      className="rounded-full border border-[#343044]/15 bg-[#FFF4E8] px-2.5 py-1 text-xs text-[#343044] hover:bg-[#F6C6B8]/35"
                       onClick={() => setConfirmTransferId(null)}
                     >
                       Cancel
@@ -396,7 +542,8 @@ export function RoomPanel(p: RoomPanelProps) {
                   </div>
                 ) : (
                   <button
-                    className="rounded-full bg-white/10 px-3 py-1 text-xs font-bold hover:bg-white/20"
+                    type="button"
+                    className="rounded-full border border-[#343044]/15 bg-[#FFF4E8] px-3 py-1 text-xs font-bold text-[#343044] transition hover:bg-[#F4D98D]/45"
                     onClick={() => { setTransferError(''); setConfirmTransferId(x.clientId); }}
                   >
                     Make host
@@ -407,25 +554,52 @@ export function RoomPanel(p: RoomPanelProps) {
           ))}
         </ul>
       </section>
-      <section className="space-y-3">
-        <h3 className="font-bold">Room settings</h3>
-        <label className="flex items-center justify-between gap-3"><span>Only the host controls playback{!p.isHost && <span className="block text-xs text-paper/50">Host can change this</span>}</span>
-          <input type="checkbox" className="h-5 w-5" checked={p.hostOnly} disabled={!p.isHost} onChange={(e) => p.onHostOnly(e.target.checked)} /></label>
+
+      <section className="space-y-3 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5">
+        <h3 className="font-display font-bold text-[#343044]">Room settings</h3>
+        <label className="flex cursor-pointer items-center justify-between gap-3">
+          <span className="text-[#343044]">
+            Only the host controls playback
+            {!p.isHost && <span className="block text-xs text-[#56506B]">Host can change this</span>}
+          </span>
+          <input type="checkbox" className="h-5 w-5 accent-[#343044]" checked={p.hostOnly} disabled={!p.isHost} onChange={(e) => p.onHostOnly(e.target.checked)} />
+        </label>
         <div>
-          <button className="btn-ghost w-full" onClick={p.onCountdown} disabled={!p.canCountdown} title={!p.canCountdown ? 'Requires a direct video link or local video file' : 'Count down 3-2-1 and start playback together'}><Timer size={16} /> Start 3-2-1 countdown</button>
-          {!p.canCountdown && <p className="mt-1 text-[11px] text-paper/50">Available when watching a synced MP4, HLS, or local video file.</p>}
+          <button
+            type="button"
+            className="btn w-full border border-[#343044]/15 bg-[#FFFAF4] text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
+            onClick={p.onCountdown}
+            disabled={!p.canCountdown}
+            title={!p.canCountdown ? 'Requires a direct video link or local video file' : 'Count down 3-2-1 and start playback together'}
+          >
+            <Timer size={16} className="text-[#946200]" aria-hidden="true" />
+            <span>Start 3-2-1 countdown</span>
+          </button>
+          {!p.canCountdown && <p className="mt-1.5 text-[11px] text-[#56506B]">Available when watching a synced MP4, HLS, or local video file.</p>}
         </div>
       </section>
-      <section className="space-y-3">
-        <h3 className="font-bold">My notifications</h3>
-        <label className="flex items-center justify-between"><span>Message pop-ups over the video</span><input type="checkbox" className="h-5 w-5" checked={p.prefs.toasts} onChange={(e) => p.onPrefs({ ...p.prefs, toasts: e.target.checked })} /></label>
-        <label className="flex items-center justify-between gap-3"><span>Pop-up duration</span><select className="rounded-lg bg-ink-900 px-2 py-1" value={p.prefs.toastMs} onChange={(e) => p.onPrefs({ ...p.prefs, toastMs: Number(e.target.value) })}>{[3000, 5000, 8000, 12000].map((v) => <option key={v} value={v}>{v / 1000}s</option>)}</select></label>
-        <label className="flex items-center justify-between"><span>Sound for new messages</span><input type="checkbox" className="h-5 w-5" checked={p.prefs.sound} onChange={(e) => p.onPrefs({ ...p.prefs, sound: e.target.checked })} /></label>
-        <label className="flex items-center justify-between">
-          <span>Wind chime sound (Fūrin)</span>
+
+      <section className="space-y-3 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5">
+        <h3 className="font-display font-bold text-[#343044]">My notifications</h3>
+        <label className="flex cursor-pointer items-center justify-between gap-3">
+          <span className="text-[#343044]">Message pop-ups over the video</span>
+          <input type="checkbox" className="h-5 w-5 accent-[#343044]" checked={p.prefs.toasts} onChange={(e) => p.onPrefs({ ...p.prefs, toasts: e.target.checked })} />
+        </label>
+        <label className="flex items-center justify-between gap-3">
+          <span className="text-[#343044]">Pop-up duration</span>
+          <select className="rounded-lg border border-[#343044]/15 bg-[#FFFAF4] px-2.5 py-1 text-xs font-bold text-[#343044]" value={p.prefs.toastMs} onChange={(e) => p.onPrefs({ ...p.prefs, toastMs: Number(e.target.value) })}>
+            {[3000, 5000, 8000, 12000].map((v) => <option key={v} value={v}>{v / 1000}s</option>)}
+          </select>
+        </label>
+        <label className="flex cursor-pointer items-center justify-between gap-3">
+          <span className="text-[#343044]">Sound for new messages</span>
+          <input type="checkbox" className="h-5 w-5 accent-[#343044]" checked={p.prefs.sound} onChange={(e) => p.onPrefs({ ...p.prefs, sound: e.target.checked })} />
+        </label>
+        <label className="flex cursor-pointer items-center justify-between gap-3">
+          <span className="text-[#343044]">Wind chime sound (Fūrin)</span>
           <input
             type="checkbox"
-            className="h-5 w-5"
+            className="h-5 w-5 accent-[#343044]"
             checked={!furinMuted}
             onChange={(e) => {
               const nextMuted = !e.target.checked;
@@ -435,10 +609,11 @@ export function RoomPanel(p: RoomPanelProps) {
           />
         </label>
       </section>
-      <section className="space-y-3">
+
+      <section className="space-y-3 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5">
         <div className="flex items-center justify-between">
-          <h3 className="font-bold">Seasonal Atmosphere</h3>
-          <span className="text-xs text-lantern-300 font-medium">
+          <h3 className="font-display font-bold text-[#343044]">Seasonal Atmosphere</h3>
+          <span className="text-xs font-bold text-[#946200]">
             {seasonPref === 'auto'
               ? `Auto · ${SEASONS[activeSeason].kanji} ${SEASONS[activeSeason].romaji}`
               : `${SEASONS[activeSeason].kanji} ${SEASONS[activeSeason].romaji}`}
@@ -450,10 +625,10 @@ export function RoomPanel(p: RoomPanelProps) {
           <button
             type="button"
             onClick={() => handleSeasonChange('auto')}
-            className={`flex w-full items-center justify-between rounded-2xl px-3.5 py-2.5 text-xs transition ${
+            className={`flex w-full items-center justify-between rounded-2xl border px-3.5 py-2.5 text-xs transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
               seasonPref === 'auto'
-                ? 'bg-lantern-400/20 text-lantern-300 ring-1 ring-lantern-400/50'
-                : 'bg-white/5 text-paper/70 hover:bg-white/10'
+                ? 'border-[#343044] bg-[#343044] text-[#FFF4E8]'
+                : 'border-[#343044]/12 bg-[#FFFAF4] text-[#343044] hover:border-[#343044]/30'
             }`}
             role="radio"
             aria-checked={seasonPref === 'auto'}
@@ -462,7 +637,7 @@ export function RoomPanel(p: RoomPanelProps) {
               <span className="text-sm">🗓️</span>
               <span className="font-bold">Automatic (Tokyo Calendar)</span>
             </span>
-            <span className="text-[11px] opacity-80">
+            <span className="text-[11px] opacity-85">
               {seasonPref === 'auto' ? `Active: ${SEASONS[activeSeason].english} (${SEASONS[activeSeason].kanji})` : 'Follow Japan seasons'}
             </span>
           </button>
@@ -481,23 +656,23 @@ export function RoomPanel(p: RoomPanelProps) {
                   onClick={() => handleSeasonChange(sKey)}
                   role="radio"
                   aria-checked={isSelected}
-                  className={`group relative flex flex-col items-start rounded-2xl border p-2.5 text-left transition-all ${
+                  className={`group relative flex flex-col items-start rounded-2xl border p-2.5 text-left transition-all focus-visible:outline-2 focus-visible:outline-[#343044] ${
                     isSelected
-                      ? 'border-lantern-400/60 bg-white/10 shadow-[0_0_12px_rgba(255,184,107,0.15)] ring-1 ring-lantern-400/50'
+                      ? 'border-[#343044] bg-[#F4D98D]/45 ring-1 ring-[#343044]/35'
                       : isCurrentlyActive && seasonPref === 'auto'
-                      ? 'border-white/20 bg-white/5 ring-1 ring-white/15'
-                      : 'border-white/10 bg-white/5 hover:border-white/20 hover:bg-white/10'
+                        ? 'border-[#343044]/25 bg-[#FFFAF4]'
+                        : 'border-[#343044]/10 bg-[#FFFAF4] hover:border-[#343044]/25'
                   }`}
                 >
                   <div className="flex w-full items-center justify-between">
                     <span className="text-base">{s.motif}</span>
-                    <span className="font-display text-sm font-bold opacity-90" style={{ color: s.accent }}>
+                    <span className="font-display text-sm font-bold text-[#343044]">
                       {s.kanji}
                     </span>
                   </div>
                   <div className="mt-1">
-                    <p className="text-xs font-bold leading-tight text-paper">{s.romaji}</p>
-                    <p className="text-[10px] text-paper/50">{s.english}</p>
+                    <p className="text-xs font-bold leading-tight text-[#343044]">{s.romaji}</p>
+                    <p className="text-[10px] text-[#56506B]">{s.english}</p>
                   </div>
                   {/* Active indicator dot */}
                   {isSelected && (
@@ -512,7 +687,13 @@ export function RoomPanel(p: RoomPanelProps) {
           </div>
         </div>
       </section>
-      <button className="btn-ghost w-full text-sakura-300" onClick={p.onLeave}>Leave room · See you soon (またね)</button>
+      <button
+        type="button"
+        className="btn w-full border border-[#F6C6B8] bg-[#F6C6B8]/40 text-xs font-bold text-[#9F3A38] hover:bg-[#F6C6B8]/65 focus-visible:outline-2 focus-visible:outline-[#343044]"
+        onClick={p.onLeave}
+      >
+        Leave room · See you soon (またね)
+      </button>
     </div>
   );
 }

@@ -70,6 +70,7 @@ export function InviteShareModal({
     setIsClient(true);
   }, []);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const linkInputRef = useRef<HTMLInputElement>(null);
   const codeInputRef = useRef<HTMLInputElement>(null);
@@ -139,6 +140,24 @@ export function InviteShareModal({
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab' && typeof dialogRef.current?.querySelectorAll === 'function') {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -241,51 +260,50 @@ export function InviteShareModal({
   };
 
   const showCapacity = typeof maxParticipants === 'number' && Number.isFinite(maxParticipants) && maxParticipants > 0;
-  const modalSurfaceBg = suppressBackdropBlur
-    ? 'bg-[#161022]/98'
-    : 'bg-ink-900/95 backdrop-blur-xl';
+  const modalSurfaceBg = 'bg-[#FFFAF4]';
 
   const content = (
     <div
-      className="fixed inset-0 z-[70] flex items-end justify-center sm:items-center sm:p-4"
+      className="room-cozy fixed inset-0 z-[70] flex items-end justify-center sm:items-center sm:p-4"
       data-invite-modal="true"
       data-fullscreen-invite={isFullscreen ? 'true' : 'false'}
     >
       {/* Dimmed Backdrop */}
       <div
-        className={`fixed inset-0 ${suppressBackdropBlur ? 'bg-black/80' : 'bg-black/70 backdrop-blur-sm'}`}
+        className={`fixed inset-0 ${suppressBackdropBlur ? 'bg-[#343044]/75' : 'bg-[#343044]/60 backdrop-blur-sm'}`}
         onClick={onClose}
         aria-hidden="true"
       />
 
       {/* Desktop Centered Dialog / Mobile Bottom Sheet */}
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descId}
         onClick={(e) => e.stopPropagation()}
-        className={`relative z-10 flex w-full max-h-[85dvh] flex-col overflow-hidden rounded-t-3xl border border-white/15 ${modalSurfaceBg} text-paper shadow-[0_24px_80px_-16px_rgba(0,0,0,0.85)] sm:max-h-[90vh] sm:max-w-md sm:rounded-3xl`}
+        className={`relative z-10 flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-t-3xl border border-[#343044]/15 ${modalSurfaceBg} text-[#343044] shadow-[0_24px_80px_-16px_rgba(52,48,68,0.45)] sm:max-h-[90vh] sm:max-w-md sm:rounded-3xl`}
       >
-        {/* Subtle top lantern glow rim */}
+        {/* Subtle top warm accent rim */}
         <div
           aria-hidden="true"
-          className="pointer-events-none h-1 w-full bg-gradient-to-r from-sakura-400/50 via-lantern-400/80 to-wisteria-400/50"
+          className="pointer-events-none h-1.5 w-full bg-gradient-to-r from-[#F6C6B8] via-[#F4D98D] to-[#D9D0F0]"
         />
 
         {/* Mobile bottom-sheet grab handle */}
         <div className="flex justify-center pt-2.5 sm:hidden" aria-hidden="true">
-          <span className="h-1 w-10 rounded-full bg-white/25" />
+          <span className="h-1 w-10 rounded-full bg-[#343044]/20" />
         </div>
 
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 pb-3.5 pt-3 sm:pt-4">
+        <div className="flex items-start justify-between gap-3 border-b border-[#343044]/10 px-5 pb-3.5 pt-3 sm:pt-4">
           <div>
-            <h2 id={titleId} className="flex items-center gap-2 font-display text-lg font-extrabold text-paper">
-              <Sparkles size={17} className="text-lantern-300" aria-hidden="true" />
+            <h2 id={titleId} className="flex items-center gap-2 font-display text-lg font-extrabold text-[#343044]">
+              <Sparkles size={17} className="text-[#946200]" aria-hidden="true" />
               <span>Invite Friends to Watch</span>
             </h2>
-            <p id={descId} className="mt-0.5 text-xs text-paper/70">
+            <p id={descId} className="mt-0.5 text-xs text-[#56506B]">
               {showCapacity || expiry
                 ? [
                     showCapacity ? `Private room · up to ${maxParticipants} people` : 'Private link access',
@@ -301,9 +319,9 @@ export function InviteShareModal({
             type="button"
             onClick={onClose}
             aria-label="Close invite dialog"
-            className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-white/10 text-paper/80 transition hover:bg-white/20 hover:text-paper active:scale-95"
+            className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-[#343044]/12 bg-[#FFF4E8] text-[#343044] transition hover:bg-[#F6C6B8]/40 active:scale-95 focus-visible:outline-2 focus-visible:outline-[#343044]"
           >
-            <X size={18} />
+            <X size={18} aria-hidden="true" />
           </button>
         </div>
 
@@ -314,12 +332,12 @@ export function InviteShareModal({
             <div
               role="note"
               data-invite-demo-warning="true"
-              className="flex items-start gap-2.5 rounded-2xl border border-lantern-400/35 bg-lantern-400/10 p-3 text-xs text-lantern-200"
+              className="flex items-start gap-2.5 rounded-2xl border border-[#F4D98D] bg-[#F4D98D]/30 p-3 text-xs text-[#343044]"
             >
-              <AlertTriangle size={16} className="mt-0.5 shrink-0 text-lantern-300" aria-hidden="true" />
+              <AlertTriangle size={16} className="mt-0.5 shrink-0 text-[#946200]" aria-hidden="true" />
               <div>
-                <p className="font-bold text-lantern-200">Local Demo Mode (same browser only)</p>
-                <p className="mt-0.5 text-paper/75">
+                <p className="font-bold text-[#343044]">Local Demo Mode (same browser only)</p>
+                <p className="mt-0.5 text-[#56506B]">
                   Demo links only work between tabs of this browser on your device. Scanning the QR code from another phone requires Supabase Live mode.
                 </p>
               </div>
@@ -332,45 +350,45 @@ export function InviteShareModal({
               role="status"
               aria-live="polite"
               data-invite-feedback={feedback.type}
-              className={`flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-semibold ${
+              className={`flex items-center gap-2 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold ${
                 feedback.type === 'link-copied' || feedback.type === 'code-copied' || feedback.type === 'shared'
-                  ? 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-200'
-                  : 'border border-sakura-400/35 bg-sakura-500/15 text-sakura-200'
+                  ? 'border-[#343044]/10 bg-[#C9DCD2]/55 text-[#1F4B38]'
+                  : 'border-[#F6C6B8] bg-[#F6C6B8]/35 text-[#9F3A38]'
               }`}
             >
               {feedback.type === 'link-copied' && (
                 <>
-                  <Check size={15} className="shrink-0" />
+                  <Check size={15} className="shrink-0" aria-hidden="true" />
                   <span>Invite link copied to clipboard!</span>
                 </>
               )}
               {feedback.type === 'code-copied' && (
                 <>
-                  <Check size={15} className="shrink-0" />
+                  <Check size={15} className="shrink-0" aria-hidden="true" />
                   <span>20-character room code copied!</span>
                 </>
               )}
               {feedback.type === 'shared' && (
                 <>
-                  <Check size={15} className="shrink-0" />
+                  <Check size={15} className="shrink-0" aria-hidden="true" />
                   <span>Invitation shared!</span>
                 </>
               )}
               {feedback.type === 'link-blocked' && (
                 <>
-                  <AlertTriangle size={15} className="shrink-0" />
+                  <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
                   <span>Clipboard access was blocked. Tap or hold the highlighted link below to copy manually.</span>
                 </>
               )}
               {feedback.type === 'code-blocked' && (
                 <>
-                  <AlertTriangle size={15} className="shrink-0" />
+                  <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
                   <span>Clipboard access was blocked. Select the room code field below to copy manually.</span>
                 </>
               )}
               {feedback.type === 'share-failed' && (
                 <>
-                  <AlertTriangle size={15} className="shrink-0" />
+                  <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
                   <span>System share sheet could not open here. Copy the invite link or use the QR code below.</span>
                 </>
               )}
@@ -378,8 +396,8 @@ export function InviteShareModal({
           )}
 
           {/* Accessible Invitation URL Box & Primary Copy Action */}
-          <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.04] p-3.5">
-            <label htmlFor="invite-modal-url" className="block text-xs font-bold uppercase tracking-wider text-paper/70">
+          <div className="space-y-2.5 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5">
+            <label htmlFor="invite-modal-url" className="block text-xs font-bold uppercase tracking-wider text-[#56506B]">
               Private Invitation Link
             </label>
             <input
@@ -390,16 +408,16 @@ export function InviteShareModal({
               onFocus={(e) => selectInput(e.currentTarget)}
               onClick={(e) => selectInput(e.currentTarget)}
               aria-label="Private invitation URL"
-              className="field min-h-[44px] py-2.5 font-mono text-xs text-paper selection:bg-lantern-400/35"
+              className="field min-h-[44px] bg-[#FFFAF4] py-2.5 font-mono text-xs text-[#343044] selection:bg-[#F4D98D]/60"
             />
             <div className="flex flex-col gap-2 sm:flex-row">
               <button
                 type="button"
                 onClick={() => void handleCopyLink()}
                 data-invite-action="copy-link"
-                className="btn-lantern min-h-[44px] flex-1 px-4 py-2.5 text-sm font-extrabold"
+                className="btn min-h-[44px] flex-1 bg-[#343044] px-4 py-2.5 text-sm font-extrabold text-[#FFF4E8] shadow-md hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
               >
-                {feedback?.type === 'link-copied' ? <Check size={16} /> : <Copy size={16} />}
+                {feedback?.type === 'link-copied' ? <Check size={16} className="text-[#C9DCD2]" aria-hidden="true" /> : <Copy size={16} className="text-[#F4D98D]" aria-hidden="true" />}
                 <span>{feedback?.type === 'link-copied' ? 'Link Copied!' : 'Copy Invite Link'}</span>
               </button>
               {nativeShareAvailable && (
@@ -408,9 +426,9 @@ export function InviteShareModal({
                   onClick={handleNativeShare}
                   disabled={sharingBusy}
                   data-invite-action="native-share"
-                  className="btn-ghost min-h-[44px] px-4 py-2.5 text-sm font-bold text-paper sm:flex-initial"
+                  className="btn min-h-[44px] border border-[#343044]/15 bg-[#FFFAF4] px-4 py-2.5 text-sm font-bold text-[#343044] hover:bg-[#F6C6B8]/35 focus-visible:outline-2 focus-visible:outline-[#343044] sm:flex-initial"
                 >
-                  <Share2 size={16} className="text-sakura-300" />
+                  <Share2 size={16} className="text-[#9F3A38]" aria-hidden="true" />
                   <span>{sharingBusy ? 'Opening…' : 'Share'}</span>
                 </button>
               )}
@@ -418,10 +436,10 @@ export function InviteShareModal({
           </div>
 
           {/* Room Code Copy Card */}
-          <div className="flex flex-col gap-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-2.5 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-3.5 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1">
-              <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-paper/60">
-                <Hash size={12} className="text-wisteria-300" aria-hidden="true" />
+              <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#56506B]">
+                <Hash size={12} className="text-[#343044]" aria-hidden="true" />
                 Room Code Only
               </span>
               {feedback?.type === 'code-blocked' ? (
@@ -432,13 +450,13 @@ export function InviteShareModal({
                   onFocus={(e) => selectInput(e.currentTarget)}
                   onClick={(e) => selectInput(e.currentTarget)}
                   aria-label="Room ID code"
-                  className="field mt-1 min-h-[44px] py-2 font-mono text-xs text-lantern-300"
+                  className="field mt-1 min-h-[44px] bg-[#FFFAF4] py-2 font-mono text-xs text-[#343044]"
                 />
               ) : (
                 <p
                   data-invite-room-code="true"
                   title={roomId}
-                  className="mt-1 truncate font-mono text-xs font-bold tracking-wider text-lantern-200"
+                  className="mt-1 truncate font-mono text-xs font-bold tracking-wider text-[#343044]"
                 >
                   {formattedCode}
                 </p>
@@ -448,21 +466,21 @@ export function InviteShareModal({
               type="button"
               onClick={() => void handleCopyCode()}
               data-invite-action="copy-code"
-              className="btn-ghost min-h-[44px] shrink-0 px-4 py-2 text-xs font-bold"
+              className="btn min-h-[44px] shrink-0 border border-[#343044]/15 bg-[#FFFAF4] px-4 py-2 text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
-              {feedback?.type === 'code-copied' ? <Check size={14} className="text-emerald-300" /> : <Copy size={14} />}
+              {feedback?.type === 'code-copied' ? <Check size={14} className="text-[#1F4B38]" aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
               <span>{feedback?.type === 'code-copied' ? 'Code Copied' : 'Copy Code'}</span>
             </button>
           </div>
 
           {/* Local SVG QR Code Card for Nearby / Phone Sharing */}
-          <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4 text-center">
+          <div className="rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-4 text-center">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-left">
-                <QrCode size={15} className="text-lantern-300" aria-hidden="true" />
+                <QrCode size={15} className="text-[#946200]" aria-hidden="true" />
                 <div>
-                  <p className="text-xs font-bold text-paper">Scan to Join Nearby</p>
-                  <p className="text-[11px] text-paper/55">Generated locally on your device</p>
+                  <p className="text-xs font-bold text-[#343044]">Scan to Join Nearby</p>
+                  <p className="text-[11px] text-[#56506B]">Generated locally on your device</p>
                 </div>
               </div>
               <button
@@ -470,27 +488,27 @@ export function InviteShareModal({
                 onClick={() => setQrZoomed((z) => !z)}
                 data-invite-action="toggle-qr-zoom"
                 aria-pressed={qrZoomed}
-                className="btn-ghost min-h-[44px] px-3 py-1.5 text-xs font-bold"
+                className="btn min-h-[44px] border border-[#343044]/15 bg-[#FFFAF4] px-3 py-1.5 text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
               >
-                {qrZoomed ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                {qrZoomed ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
                 <span>{qrZoomed ? 'Standard Size' : 'Enlarge QR'}</span>
               </button>
             </div>
 
-            <div className="inline-flex flex-col items-center rounded-2xl bg-[#f7ecdf] p-3.5 shadow-lg ring-2 ring-lantern-300/30">
+            <div className="inline-flex flex-col items-center rounded-2xl border border-[#343044]/10 bg-white p-3.5 shadow-sm">
               <QRCodeSVG
                 value={canonicalUrl}
                 size={qrZoomed ? 236 : 164}
                 level="M"
                 marginSize={3}
-                bgColor="#f7ecdf"
-                fgColor="#140e1b"
+                bgColor="#FFFFFF"
+                fgColor="#343044"
                 title={`QR code to join room ${roomId}`}
               />
             </div>
 
-            <p className="mt-2.5 flex items-center justify-center gap-1.5 text-[11px] text-paper/60">
-              <Users size={12} className="text-sakura-300" aria-hidden="true" />
+            <p className="mt-2.5 flex items-center justify-center gap-1.5 text-[11px] text-[#56506B]">
+              <Users size={12} className="text-[#9F3A38]" aria-hidden="true" />
               <span>Guests only need to pick a nickname before joining.</span>
             </p>
           </div>
@@ -583,17 +601,17 @@ export function PostCreateInviteBanner({
     <section
       aria-label="Room created — invite your friends"
       data-post-create-invite="true"
-      className="relative z-10 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-lantern-400/35 bg-gradient-to-r from-ink-800/95 via-ink-800/90 to-ink-900/95 px-4 py-3 shadow-[0_12px_36px_-14px_rgba(255,184,107,0.4)] backdrop-blur-md"
+      className="relative z-10 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[#343044]/12 bg-gradient-to-r from-[#FFFAF4] via-[#FFF4E8] to-[#F6C6B8]/35 px-4 py-3 shadow-[0_14px_34px_-22px_rgba(52,48,68,0.28)]"
     >
       <div className="min-w-0 flex-1">
-        <p className="flex items-center gap-2 font-display text-sm font-extrabold text-paper sm:text-base">
-          <Sparkles size={15} className="shrink-0 text-lantern-300" aria-hidden="true" />
+        <p className="flex items-center gap-2 font-display text-sm font-extrabold text-[#343044] sm:text-base">
+          <Sparkles size={15} className="shrink-0 text-[#946200]" aria-hidden="true" />
           <span>Your private watch room is ready — invite friends</span>
         </p>
-        <p className="mt-0.5 text-xs text-paper/70">
+        <p className="mt-0.5 text-xs text-[#56506B]">
           {demo
             ? 'Demo mode: open this link in another tab of this browser to test together.'
-            : 'Send the link or QR code now. You can start screen sharing anytime below.'}
+            : 'Send the link or QR code now. You can start screen sharing anytime using the button above.'}
         </p>
       </div>
 
@@ -602,9 +620,9 @@ export function PostCreateInviteBanner({
           type="button"
           onClick={() => void handleCopy()}
           data-post-create-action="copy"
-          className="btn-lantern min-h-[44px] px-4 py-2 text-xs font-extrabold"
+          className="btn min-h-[44px] bg-[#343044] px-4 py-2 text-xs font-extrabold text-[#FFF4E8] shadow-md hover:bg-[#46415c] focus-visible:outline-2 focus-visible:outline-[#343044]"
         >
-          {status === 'copied' ? <Check size={14} /> : <Copy size={14} />}
+          {status === 'copied' ? <Check size={14} className="text-[#C9DCD2]" aria-hidden="true" /> : <Copy size={14} className="text-[#F4D98D]" aria-hidden="true" />}
           <span>{status === 'copied' ? 'Link Copied!' : 'Copy Link'}</span>
         </button>
 
@@ -614,9 +632,9 @@ export function PostCreateInviteBanner({
             onClick={handleShare}
             disabled={sharing}
             data-post-create-action="share"
-            className="btn-ghost min-h-[44px] px-3.5 py-2 text-xs font-bold"
+            className="btn min-h-[44px] border border-[#343044]/15 bg-[#FFFAF4] px-3.5 py-2 text-xs font-bold text-[#343044] hover:bg-[#F6C6B8]/35 focus-visible:outline-2 focus-visible:outline-[#343044]"
           >
-            {status === 'shared' ? <Check size={14} className="text-emerald-300" /> : <Share2 size={14} className="text-sakura-300" />}
+            {status === 'shared' ? <Check size={14} className="text-[#1F4B38]" aria-hidden="true" /> : <Share2 size={14} className="text-[#9F3A38]" aria-hidden="true" />}
             <span>{status === 'shared' ? 'Shared!' : 'Share'}</span>
           </button>
         )}
@@ -625,9 +643,9 @@ export function PostCreateInviteBanner({
           type="button"
           onClick={onShowQr}
           data-post-create-action="qr"
-          className="btn-ghost min-h-[44px] px-3.5 py-2 text-xs font-bold"
+          className="btn min-h-[44px] border border-[#343044]/15 bg-[#FFFAF4] px-3.5 py-2 text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45 focus-visible:outline-2 focus-visible:outline-[#343044]"
         >
-          <QrCode size={14} className="text-lantern-300" />
+          <QrCode size={14} className="text-[#946200]" aria-hidden="true" />
           <span>Show QR</span>
         </button>
 
@@ -636,9 +654,9 @@ export function PostCreateInviteBanner({
           onClick={onDismiss}
           aria-label="Dismiss welcome invite prompt"
           data-post-create-action="dismiss"
-          className="grid h-11 w-11 place-items-center rounded-full text-paper/60 transition hover:bg-white/10 hover:text-paper active:scale-95"
+          className="grid h-11 w-11 place-items-center rounded-full text-[#56506B] transition hover:bg-[#343044]/10 hover:text-[#343044] active:scale-95 focus-visible:outline-2 focus-visible:outline-[#343044]"
         >
-          <X size={16} />
+          <X size={16} aria-hidden="true" />
         </button>
       </div>
     </section>

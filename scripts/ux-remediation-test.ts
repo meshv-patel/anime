@@ -1107,6 +1107,7 @@ async function run() {
     createRoomAuthorityController,
     resolveAuthoritativeHostClientId,
     resolveEpochSequenceBaseline,
+    resolveHostScreenShareReadiness,
     wireRoomSessionRuntime
   } = await import('../src/hooks/useRoomSession');
   const { BaseTransport } = await import('../src/realtime/transport');
@@ -4481,6 +4482,395 @@ async function run() {
 
   check('Section 7e completed all D5 regression checks', () => {
     assert.equal(section7eCompleted, EXPECTED_SECTION_7E_TESTS);
+  });
+
+  console.log('\n8. Screen-Share Timing Race & Authority Readiness Regression Checks');
+
+  check('resolveHostScreenShareReadiness fails closed unless key verified, connected, Presence synced, and client is host', () => {
+    const hostPeer: Peer = { clientId: 'cid-h1', userId: 'u-host', nickname: 'Host', avatar: '🌸', joinedAt: 100 };
+    const newerHostPeer: Peer = { clientId: 'cid-h2', userId: 'u-host', nickname: 'Host2', avatar: '🌸', joinedAt: 200 };
+    const guestPeer: Peer = { clientId: 'cid-g1', userId: 'u-guest', nickname: 'Guest', avatar: '🦊', joinedAt: 150 };
+
+    // 1. Connecting -> disabled even with peers present
+    assert.equal(
+      resolveHostScreenShareReadiness({
+        isHost: true,
+        hostPubkey: 'pk-1',
+        status: 'connecting',
+        presenceSynced: false,
+        peers: [hostPeer],
+        hostId: 'u-host',
+        authorityVerified: true,
+        currentUserId: 'u-host',
+        myClientId: 'cid-h1'
+      }).reason,
+      'not-connected'
+    );
+
+    // 2. Connected, before Presence sync -> disabled even with stale peers
+    assert.equal(
+      resolveHostScreenShareReadiness({
+        isHost: true,
+        hostPubkey: 'pk-1',
+        status: 'connected',
+        presenceSynced: false,
+        peers: [hostPeer],
+        hostId: 'u-host',
+        authorityVerified: true,
+        currentUserId: 'u-host',
+        myClientId: 'cid-h1'
+      }).reason,
+      'presence-pending'
+    );
+
+    // 3. Connected + synced, host absent from Presence -> disabled
+    assert.equal(
+      resolveHostScreenShareReadiness({
+        isHost: true,
+        hostPubkey: 'pk-1',
+        status: 'connected',
+        presenceSynced: true,
+        peers: [guestPeer],
+        hostId: 'u-host',
+        authorityVerified: true,
+        currentUserId: 'u-host',
+        myClientId: 'cid-h1'
+      }).reason,
+      'host-not-present'
+    );
+
+    // 4. Connected + synced, newer tab is authoritative host -> older tab disabled
+    assert.equal(
+      resolveHostScreenShareReadiness({
+        isHost: true,
+        hostPubkey: 'pk-1',
+        status: 'connected',
+        presenceSynced: true,
+        peers: [hostPeer, newerHostPeer],
+        hostId: 'u-host',
+        authorityVerified: true,
+        currentUserId: 'u-host',
+        myClientId: 'cid-h1'
+      }).reason,
+      'host-client-mismatch'
+    );
+
+    // 5. Missing hostPubkey or unverified authority or non-host -> disabled
+    assert.equal(
+      resolveHostScreenShareReadiness({
+        isHost: true,
+        hostPubkey: null,
+        status: 'connected',
+        presenceSynced: true,
+        peers: [hostPeer],
+        hostId: 'u-host',
+        authorityVerified: true,
+        currentUserId: 'u-host',
+        myClientId: 'cid-h1'
+      }).reason,
+      'not-host'
+    );
+    assert.equal(
+      resolveHostScreenShareReadiness({
+        isHost: false,
+        hostPubkey: 'pk-1',
+        status: 'connected',
+        presenceSynced: true,
+        peers: [guestPeer, hostPeer],
+        hostId: 'u-host',
+        authorityVerified: true,
+        currentUserId: 'u-guest',
+        myClientId: 'cid-g1'
+      }).reason,
+      'not-host'
+    );
+
+    // 6. All 4 checks hold -> ready
+    const readyRes = resolveHostScreenShareReadiness({
+      isHost: true,
+      hostPubkey: 'pk-1',
+      status: 'connected',
+      presenceSynced: true,
+      peers: [guestPeer, hostPeer],
+      hostId: 'u-host',
+      authorityVerified: true,
+      currentUserId: 'u-host',
+      myClientId: 'cid-h1'
+    });
+    assert.deepEqual(readyRes, { ready: true, authoritativeHostClientId: 'cid-h1', reason: 'resolved' });
+  });
+
+  check('Stage UI renders disabled Share Screen during Connecting/Presence sync and Host Verification Needed on key error', () => {
+    const noopSync = {
+      state: { source: null, playing: false, time: 0 },
+      attach() {}, onReady() {}, resume() {},
+      play: async () => {}, pause: async () => {}, seek: async () => {},
+      currentTime: () => 0
+    } as any;
+    const baseProps = {
+      stageRef: { current: null },
+      sync: noopSync,
+      source: null,
+      localFile: null,
+      canControl: true,
+      syncStatus: 'idle' as const,
+      isFs: false,
+      fsSupported: false,
+      onFs() {},
+      viewMode: 'video' as const,
+      onViewMode() {},
+      screenStream: null,
+      screenOwner: null,
+      sharerName: 'Host',
+      isHost: true,
+      isRoomOwner: true,
+      hostName: 'Host',
+      screenStatus: 'idle' as const,
+      hasScreenAudio: false,
+      screenAudioWarning: null,
+      onStartScreen() {},
+      onStopScreen() {},
+      floats: [],
+      fx: [],
+      toasts: [],
+      unread: 0,
+      countdown: null,
+      theater: false,
+      onPickLocal() {}
+    };
+
+    const extractStageBtn = (html: string) => html.match(/<button[^>]*data-stage-share-btn="true"[^>]*>/)?.[0] ?? '';
+
+    const connectingHtml = renderToStaticMarkup(
+      React.createElement(Stage, { ...baseProps, canShareScreen: false, connStatus: 'connecting', presenceSynced: false })
+    );
+    assert.ok(connectingHtml.includes('Connecting to Room…'));
+    assert.ok(extractStageBtn(connectingHtml).includes('disabled=""'));
+    assert.ok(!connectingHtml.includes('Waiting for Host&#x27;s Screen Stream'));
+
+    const syncingPresenceHtml = renderToStaticMarkup(
+      React.createElement(Stage, { ...baseProps, canShareScreen: false, connStatus: 'connected', presenceSynced: false })
+    );
+    assert.ok(syncingPresenceHtml.includes('Syncing Host Presence…'));
+    assert.ok(extractStageBtn(syncingPresenceHtml).includes('disabled=""'));
+
+    const readyHtml = renderToStaticMarkup(
+      React.createElement(Stage, { ...baseProps, canShareScreen: true, connStatus: 'connected', presenceSynced: true })
+    );
+    assert.ok(readyHtml.includes('Start Watching Anime Together'));
+    const readyStageBtn = extractStageBtn(readyHtml);
+    assert.ok(readyStageBtn.length > 0 && !readyStageBtn.includes('disabled'));
+
+    const keyFailHtml = renderToStaticMarkup(
+      React.createElement(Stage, {
+        ...baseProps,
+        isHost: false,
+        canShareScreen: false,
+        hostAuthPending: true,
+        hostKeyError: '[security] Host public key registration verification failed',
+        connStatus: 'connected',
+        presenceSynced: true,
+        onRetryHostAuthority() {}
+      })
+    );
+    assert.ok(keyFailHtml.includes('Host Verification Needed'));
+    assert.ok(keyFailHtml.includes('Retry Verification'));
+    assert.ok(extractStageBtn(keyFailHtml).includes('disabled=""'));
+
+    const guestHtml = renderToStaticMarkup(
+      React.createElement(Stage, {
+        ...baseProps,
+        isHost: false,
+        isRoomOwner: false,
+        canShareScreen: false,
+        canControl: false,
+        connStatus: 'connected',
+        presenceSynced: true
+      })
+    );
+    assert.ok(guestHtml.includes('Waiting for Host'));
+    assert.ok(!guestHtml.includes('Share Screen'));
+  });
+
+  await checkAsync('wireRoomSessionRuntime gates presenceSynced & authority across connect, delayed Presence, and reconnect', async () => {
+    await withMockWebRtcGlobals(async ({ getDisplayCalls }) => {
+      const kp = await realGenerateHostKeyHandle('room-stage-gating');
+      const room: HarnessRoom = {
+        id: 'room-stage-gating',
+        hostId: 'u-host',
+        hostEpoch: 1,
+        hostSeq: 0,
+        hostPubkey: kp.publicKeyStr,
+        hostOnly: true,
+        playback: { op: 'pause', time: 0, playing: false, seq: 0, at: 1000 },
+        expiresAt: Date.now() + 60_000
+      };
+
+      class StagedTransport extends BaseTransport {
+        peersList: Peer[] = [];
+        join() { this.status = 'connecting'; }
+        leave() { this.setStatus('offline'); }
+        send() {}
+        emitStatus(s: ConnStatus) { this.setStatus(s); }
+        emitPresence(list: Peer[]) { this.peersList = list; this.setPeers(list); }
+      }
+
+      const hostT = new StagedTransport();
+      const guestT = new StagedTransport();
+      const roomRef = { current: room as HarnessRoom | null };
+      const peersRef = { current: [] as Peer[] };
+      const hostOnlyRef = { current: true };
+      const presenceStates: boolean[] = [];
+      let shouldFailReg = false;
+
+      const rt = wireRoomSessionRuntime({
+        roomId: room.id,
+        userId: 'u-host',
+        initialRoom: room,
+        initialAuthorityVerified: true,
+        initialBaselineSeq: 0,
+        profile: { nickname: 'Host', avatar: '🌸' },
+        transport: hostT,
+        roomRef,
+        peersRef,
+        hostOnlyRef,
+        isDisposed: () => false,
+        onRoomUpdated: () => {},
+        onHostOnlyUpdated: () => {},
+        onAuthorityChange: () => {},
+        onPresenceSynced: (s) => presenceStates.push(s),
+        onPeersUpdated: () => {},
+        onStatusUpdated: () => {},
+        onSourceUpdated: () => {},
+        onSyncStatusUpdated: () => {},
+        onRoomExpired: () => {},
+        roomApi: {
+          getRoom: async () => (shouldFailReg ? { ...room, hostPubkey: null } : room),
+          claimHost: async () => room,
+          heartbeat: async () => {},
+          getHostKeyHandle: async () => kp,
+          generateHostKeyHandle: async () => kp,
+          registerHostPubKey: async () => {
+            if (shouldFailReg) throw new Error('Simulated register_host_pubkey error');
+            return room;
+          },
+          updatePlayback: async () => room
+        },
+        monitorIntervalMs: 60_000,
+        authorityTiming: { initialRequestDelayMs: 10, retryDelayMs: 10, maxRecoveryAttempts: 1 }
+      });
+
+      // 1. Connecting state: readiness false & MediaManager denies start('screen')
+      assert.equal(rt.authority.isPresenceSynced(), false);
+      assert.equal(
+        resolveHostScreenShareReadiness({
+          isHost: rt.authority.isHost(),
+          hostPubkey: roomRef.current?.hostPubkey,
+          status: hostT.status,
+          presenceSynced: rt.authority.isPresenceSynced(),
+          peers: peersRef.current,
+          hostId: room.hostId,
+          authorityVerified: rt.authority.isAuthorityVerified(),
+          currentUserId: 'u-host',
+          myClientId: hostT.clientId
+        }).ready,
+        false
+      );
+      let deniedConnecting = false;
+      try { await rt.media.start('screen'); } catch (e) { deniedConnecting = e instanceof MediaError && e.code === 'denied'; }
+      assert.equal(deniedConnecting, true);
+
+      // 2. Connected BEFORE Presence sync: STILL not ready and MediaManager STILL fails closed
+      hostT.emitStatus('connected');
+      assert.equal(rt.authority.isPresenceSynced(), false);
+      let deniedNoPresence = false;
+      try { await rt.media.start('screen'); } catch (e) { deniedNoPresence = e instanceof MediaError && e.code === 'denied'; }
+      assert.equal(deniedNoPresence, true);
+
+      // 3. Guest-only Presence sync (without host self): STILL not ready
+      hostT.emitPresence([{ clientId: guestT.clientId, userId: 'u-guest', nickname: 'Guest', avatar: '🦊', joinedAt: 150 }]);
+      assert.equal(rt.authority.isPresenceSynced(), false);
+
+      // 4. Host Presence synced: readiness becomes true and start('screen') succeeds
+      const hostPeer: Peer = { clientId: hostT.clientId, userId: 'u-host', nickname: 'Host', avatar: '🌸', joinedAt: 200 };
+      hostT.emitPresence([hostPeer]);
+      assert.equal(rt.authority.isPresenceSynced(), true);
+      assert.equal(
+        resolveHostScreenShareReadiness({
+          isHost: rt.authority.isHost(),
+          hostPubkey: roomRef.current?.hostPubkey,
+          status: hostT.status,
+          presenceSynced: rt.authority.isPresenceSynced(),
+          peers: peersRef.current,
+          hostId: room.hostId,
+          authorityVerified: rt.authority.isAuthorityVerified(),
+          currentUserId: 'u-host',
+          myClientId: hostT.clientId
+        }).ready,
+        true
+      );
+      await rt.media.start('screen');
+      assert.equal(getDisplayCalls(), 1);
+      rt.media.stop('screen');
+
+      // 5. Reconnect invalidates authority + presenceSynced, and only recovers once BOTH reconcile & fresh Presence complete
+      hostT.emitStatus('reconnecting');
+      assert.equal(rt.authority.isPresenceSynced(), false);
+      assert.equal(rt.authority.isAuthorityVerified(), false);
+
+      hostT.emitStatus('connected');
+      await rt.authority.reconcileRoom('connected');
+      // Reconciled, but fresh Presence hasn't synced yet -> STILL false
+      assert.equal(rt.authority.isAuthorityVerified(), true);
+      assert.equal(rt.authority.isPresenceSynced(), false);
+      assert.equal(
+        resolveHostScreenShareReadiness({
+          isHost: rt.authority.isHost(),
+          hostPubkey: roomRef.current?.hostPubkey,
+          status: hostT.status,
+          presenceSynced: rt.authority.isPresenceSynced(),
+          peers: peersRef.current,
+          hostId: room.hostId,
+          authorityVerified: rt.authority.isAuthorityVerified(),
+          currentUserId: 'u-host',
+          myClientId: hostT.clientId
+        }).ready,
+        false
+      );
+
+      // Fresh Presence arrives -> recovered
+      hostT.emitPresence([hostPeer]);
+      assert.equal(rt.authority.isPresenceSynced(), true);
+      assert.equal(
+        resolveHostScreenShareReadiness({
+          isHost: rt.authority.isHost(),
+          hostPubkey: roomRef.current?.hostPubkey,
+          status: hostT.status,
+          presenceSynced: rt.authority.isPresenceSynced(),
+          peers: peersRef.current,
+          hostId: room.hostId,
+          authorityVerified: rt.authority.isAuthorityVerified(),
+          currentUserId: 'u-host',
+          myClientId: hostT.clientId
+        }).ready,
+        true
+      );
+
+      // 6. Reconnect with failing host-key registration remains fail-closed
+      shouldFailReg = true;
+      hostT.emitStatus('reconnecting');
+      hostT.emitStatus('connected');
+      hostT.emitPresence([hostPeer]);
+      await rt.authority.reconcileRoom('connected');
+      assert.equal(rt.authority.isAuthorityVerified(), false);
+      assert.equal(rt.authority.isHost(), false);
+      let deniedFailedKey = false;
+      try { await rt.media.start('screen'); } catch (e) { deniedFailedKey = e instanceof MediaError && e.code === 'denied'; }
+      assert.equal(deniedFailedKey, true);
+      assert.ok(presenceStates.includes(false) && presenceStates.includes(true));
+
+      rt.cleanup();
+    });
   });
 
   suiteCompleted = true;

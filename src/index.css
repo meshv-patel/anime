@@ -2,33 +2,228 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { color-scheme: dark; }
+:root {
+  color-scheme: dark;
+
+  /* Midnight / night backgrounds */
+  --bg-void: #0b0712;
+  --bg-night: #140e1b;
+  --bg-midnight: #1b1425;
+  --bg-twilight: #251c33;
+
+  /* Lacquer and shoji surfaces */
+  --surface-lacquer: #1b1425;
+  --surface-lacquer-elevated: #251c33;
+  --surface-shoji: rgba(37, 28, 51, 0.70);
+  --surface-shoji-solid: #231a30;
+  --surface-field: rgba(27, 20, 37, 0.80);
+  --surface-mist: rgba(255, 255, 255, 0.05);
+
+  /* Moonlight ivory text */
+  --text-ivory: #f7ecdf;
+  --text-ivory-muted: rgba(247, 236, 223, 0.72);
+  --text-ivory-subtle: rgba(247, 236, 223, 0.50);
+
+  /* Accent palette: lantern amber, sakura pink, wisteria */
+  --lantern-300: #ffd793;
+  --lantern-400: #ffb86b;
+  --lantern-500: #f59e3f;
+  --lantern-glow: rgba(255, 184, 107, 0.14);
+
+  --sakura-200: #f9cfdc;
+  --sakura-300: #f4a6c0;
+  --sakura-400: #ee80a6;
+  --sakura-500: #df5a8b;
+
+  --wisteria-300: #cbb8ff;
+  --wisteria-400: #a98bff;
+  --wisteria-glow: rgba(169, 139, 255, 0.12);
+
+  /* Semantic status colors */
+  --color-success: #6ee7b7;
+  --color-success-bg: rgba(52, 211, 153, 0.15);
+  --color-warning: #fcd34d;
+  --color-warning-bg: rgba(251, 191, 36, 0.15);
+  --color-error: #fda4af;
+  --color-error-bg: rgba(244, 63, 94, 0.18);
+
+  /* Seasonal overrides (synced with lib/season.ts via data-season) */
+  --season-accent: #f4a6c0;
+  --season-sub: #f9cfdc;
+  --season-glow: rgba(244, 166, 192, 0.12);
+
+  /* Surface borders and rim lighting */
+  --border-shoji: rgba(255, 255, 255, 0.10);
+  --border-shoji-strong: rgba(255, 255, 255, 0.16);
+  --border-kumiko: rgba(255, 184, 107, 0.24);
+  --rim-moonlight: inset 0 1px 0 rgba(247, 236, 223, 0.08);
+
+  /* Shadows and elevation */
+  --shadow-shoji: 0 20px 50px -24px rgba(8, 5, 16, 0.78), var(--rim-moonlight);
+  --shadow-lantern: 0 8px 30px -8px rgba(255, 184, 107, 0.70);
+  --shadow-modal: 0 28px 80px -20px rgba(4, 2, 10, 0.90);
+
+  /* Standard radii */
+  --radius-panel: 1.5rem;
+  --radius-card: 1rem;
+  --radius-control: 0.75rem;
+  --radius-pill: 9999px;
+
+  /* Z-index layers */
+  --z-backdrop: -10;
+  --z-ambient: 0;
+  --z-content: 10;
+  --z-header: 20;
+  --z-hud: 30;
+  --z-fullscreen: 50;
+  --z-modal: 60;
+  --z-tooltip: 70;
+}
+
+[data-season='spring'] {
+  --season-accent: #f4a6c0;
+  --season-sub: #f9cfdc;
+  --season-glow: rgba(244, 166, 192, 0.12);
+}
+
+[data-season='summer'] {
+  --season-accent: #7ec8e3;
+  --season-sub: #ffd793;
+  --season-glow: rgba(126, 200, 227, 0.10);
+}
+
+[data-season='autumn'] {
+  --season-accent: #e07a5f;
+  --season-sub: #ffb86b;
+  --season-glow: rgba(224, 122, 95, 0.12);
+}
+
+[data-season='winter'] {
+  --season-accent: #b0c4de;
+  --season-sub: #e8f0fe;
+  --season-glow: rgba(176, 196, 222, 0.10);
+}
+
 html, body, #root { min-height: 100%; }
 body {
   @apply font-sans text-paper antialiased;
-  background:
-    radial-gradient(900px 500px at 85% -10%, rgba(255,184,107,.14), transparent 60%),
-    radial-gradient(800px 600px at -10% 20%, rgba(169,139,255,.12), transparent 60%),
-    #140e1b;
-  background-attachment: fixed;
+  background-color: var(--bg-night);
 }
-:focus-visible { outline: 2px solid #ffb86b; outline-offset: 2px; }
+.night-backdrop {
+  z-index: var(--z-backdrop);
+  background-image:
+    radial-gradient(900px 500px at 85% -10%, var(--lantern-glow), transparent 60%),
+    radial-gradient(800px 600px at -10% 20%, var(--wisteria-glow), transparent 60%);
+}
+:focus-visible { outline: 2px solid var(--lantern-400); outline-offset: 2px; }
+.landing-pastel :focus-visible { outline: 2px solid #343044; outline-offset: 2px; }
+.landing-plum :focus-visible { outline: 2px solid #F4D98D; outline-offset: 2px; }
+
+/* Scoped Cream/Pastel overrides for Landing & Lobby surfaces (keeps RoomPage dark .panel/.field intact) */
+.landing-pastel .panel {
+  border-color: rgba(52, 48, 68, 0.12);
+  background-color: #FFFAF4;
+  color: #343044;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 24px 60px -24px rgba(52, 48, 68, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+.landing-pastel .field {
+  border-color: rgba(52, 48, 68, 0.16);
+  background-color: #FFF4E8;
+  color: #343044;
+}
+.landing-pastel .field::placeholder {
+  color: rgba(86, 80, 107, 0.65);
+}
+.landing-pastel .field:focus {
+  border-color: #343044;
+  background-color: #FFFFFF;
+}
+
+/* Scoped Warm Cream & Pastel Watch Room theme matching approved Homepage & Lobby direction */
+.room-cozy {
+  color-scheme: light;
+}
+.room-cozy :focus-visible { outline: 2px solid #343044; outline-offset: 2px; }
+.room-cozy .panel {
+  border-color: rgba(52, 48, 68, 0.12);
+  background-color: #FFFAF4;
+  color: #343044;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 18px 40px -24px rgba(52, 48, 68, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+.room-cozy .field {
+  border-color: rgba(52, 48, 68, 0.16);
+  background-color: #FFF4E8;
+  color: #343044;
+}
+.room-cozy .field::placeholder {
+  color: rgba(86, 80, 107, 0.65);
+}
+.room-cozy .field:focus {
+  border-color: #343044;
+  background-color: #FFFFFF;
+}
+.room-cozy .btn-ghost {
+  border-color: rgba(52, 48, 68, 0.15);
+  background-color: #FFF4E8;
+  color: #343044;
+}
+.room-cozy .btn-ghost:hover {
+  background-color: #F4EFE8;
+}
+.room-cozy .icon-btn {
+  background-color: rgba(52, 48, 68, 0.06);
+  color: #343044;
+}
+.room-cozy .icon-btn:hover {
+  background-color: rgba(52, 48, 68, 0.12);
+}
 
 @layer components {
-  .panel { @apply rounded-3xl border border-white/10 bg-ink-800/70 backdrop-blur-md; }
+  .panel {
+    @apply rounded-3xl border border-white/10 bg-ink-800/70 backdrop-blur-md;
+    box-shadow: var(--rim-moonlight);
+  }
   .btn { @apply inline-flex items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40; }
-  .btn-lantern { @apply btn bg-lantern-400 text-ink-950 hover:bg-lantern-300 shadow-[0_8px_30px_-8px_rgba(255,184,107,.7)]; }
+  .btn-lantern {
+    @apply btn bg-lantern-400 text-ink-950 hover:bg-lantern-300;
+    box-shadow: var(--shadow-lantern);
+  }
   .btn-sakura { @apply btn bg-sakura-400 text-ink-950 hover:bg-sakura-300; }
   .btn-ghost { @apply btn border border-white/15 bg-white/5 hover:bg-white/10; }
   .icon-btn { @apply grid h-10 w-10 place-items-center rounded-full bg-white/10 transition hover:bg-white/20 active:scale-90 disabled:opacity-40; }
   .field { @apply w-full rounded-2xl border border-white/10 bg-ink-900/80 px-4 py-3 text-sm placeholder:text-paper/40 focus:border-lantern-400 focus:outline-none; }
+  .shoji-card {
+    border: 1px solid var(--border-shoji);
+    background: linear-gradient(165deg, rgba(37, 28, 51, 0.78) 0%, rgba(22, 15, 31, 0.90) 100%);
+    box-shadow: var(--shadow-shoji);
+  }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
 }
 
-/* Falling petals (landing) */
+/* Pastel landing page decorative & preview motion (GPU transform/opacity only) */
+@keyframes pastel-float {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -10px, 0); }
+}
+.pastel-float-slow { animation: pastel-float 7s ease-in-out infinite; }
+.pastel-float-alt { animation: pastel-float 8.5s ease-in-out -3.2s infinite; }
+@keyframes pastel-reaction-pop {
+  0% { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.9); }
+  18% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  85% { opacity: 1; transform: translate3d(0, -6px, 0) scale(1); }
+  100% { opacity: 0; transform: translate3d(0, -14px, 0) scale(0.96); }
+}
+.pastel-reaction-pop { animation: pastel-reaction-pop 2.2s ease-out forwards; }
+
+/* Legacy petals / lantern animation preserved cleanly */
 @keyframes petal { 0% { transform: translate3d(0,-8vh,0) rotate(0); opacity: 0; } 10% { opacity: .9; } 100% { transform: translate3d(-18vw,108vh,0) rotate(540deg); opacity: 0; } }
 .petal { position: fixed; top: 0; width: 12px; height: 9px; border-radius: 80% 0 80% 0; background: linear-gradient(135deg,#f9cfdc,#ee80a6); pointer-events: none; animation: petal linear infinite; z-index: 0; }
-@keyframes lantern { 0%,100% { opacity: .85; } 50% { opacity: 1; } }
-.lantern-glow { animation: lantern 3.4s ease-in-out infinite; }
+@keyframes lantern { 0%,100% { opacity: .86; transform: scale(1); } 50% { opacity: 1; transform: scale(1.015); } }
+.lantern-glow { animation: lantern 4.2s ease-in-out infinite; transform-origin: center; }
 
 /* Reaction special effects (CSS only, GPU-friendly transforms/opacity) */
 @keyframes fx-pulse { 0% { opacity: 0; } 20% { opacity: 1; } 100% { opacity: 0; } }
@@ -167,10 +362,15 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .petal, .lantern-glow, .fx-pink, .fx-gold, .fx-fire, .fx-conf, .fx-heart, .fx-skull, .fx-dim,
+  .night-backdrop, .seasonal-ambient-glow { transition: none !important; }
+  .pastel-float-slow, .pastel-float-alt, .pastel-reaction-pop,
+  .petal, .lantern-glow,
+  .fx-pink, .fx-gold, .fx-fire, .fx-conf, .fx-heart, .fx-skull, .fx-dim,
   .furin-ringing .furin-bell, .furin-ringing .furin-tanzaku,
   .particle-sakura, .particle-summer, .particle-momiji, .particle-yuki, .summer-firefly-glow,
-  .seasonal-particle { animation: none !important; display: none !important; }
+  .seasonal-particle { animation: none !important; }
+  .petal, .particle-sakura, .particle-summer, .particle-momiji, .particle-yuki,
+  .summer-firefly-glow, .seasonal-particle { display: none !important; }
 }
 input[type='range'] { accent-color: #ffb86b; }
 ::-webkit-scrollbar { width: 8px; height: 5px; }

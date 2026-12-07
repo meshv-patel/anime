@@ -1,113 +1,288 @@
-import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
-import { Film, MessagesSquare, MonitorUp, Sparkles, Users } from 'lucide-react';
+import { ArrowRight, QrCode, Share2, Sparkles, Users } from 'lucide-react';
 import { ModeBadge } from '../components/ModeBadge';
+import { FeatureDiscovery } from '../components/landing/FeatureDiscovery';
+import { HeroCozyDesk } from '../components/landing/HeroCozyDesk';
+import { MemoriesScrapbook } from '../components/landing/MemoriesScrapbook';
+import { SeasonalMoodShowcase } from '../components/landing/SeasonalMoodShowcase';
+import { WatchPartyDemo } from '../components/landing/WatchPartyDemo';
 import { loadHistory } from '../lib/storage';
 
-function Hero() {
+const HOW_STEPS = [
+  {
+    num: '01',
+    accent: 'bg-[#F6C6B8]',
+    title: 'Create a cozy room',
+    detail: 'Pick a nickname and avatar crest. Your room generates an unguessable 20-character invite ID.',
+  },
+  {
+    num: '02',
+    accent: 'bg-[#C9DCD2]',
+    title: 'Share link or QR code',
+    detail: 'Copy in one tap, open your phone share menu, or display a crisp QR code right inside the room.',
+  },
+  {
+    num: '03',
+    accent: 'bg-[#D9D0F0]',
+    title: 'Press play together',
+    detail: 'Stream a browser tab live with audio or load MP4, HLS, and local video files side by side.',
+  },
+];
+
+function PastelBrandMark() {
   return (
-    <svg viewBox="0 0 560 440" className="w-full drop-shadow-[0_30px_60px_rgba(255,184,107,.18)]" role="img" aria-label="A torii gate under a large moon with falling cherry blossoms">
-      <defs>
-        <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#2a1c3f" /><stop offset=".7" stopColor="#5b2f58" /><stop offset="1" stopColor="#d9758c" /></linearGradient>
-        <radialGradient id="moon" cx=".4" cy=".4"><stop offset="0" stopColor="#fff3dc" /><stop offset="1" stopColor="#ffc47a" /></radialGradient>
-        <radialGradient id="glow"><stop offset="0" stopColor="#ffb86b" stopOpacity=".9" /><stop offset="1" stopColor="#ffb86b" stopOpacity="0" /></radialGradient>
-      </defs>
-      <rect width="560" height="440" rx="36" fill="url(#sky)" />
-      <circle cx="300" cy="170" r="150" fill="url(#glow)" opacity=".35" />
-      <circle cx="300" cy="170" r="92" fill="url(#moon)" />
-      {[[70, 60], [150, 30], [450, 70], [510, 140], [90, 140], [410, 30]].map(([x, y], i) => <circle key={i} cx={x} cy={y} r="1.8" fill="#fff3dc" opacity=".8" />)}
-      <path d="M0 330 Q90 270 190 320 T380 310 T560 300 V440 H0Z" fill="#241634" />
-      <path d="M0 370 Q140 330 280 365 T560 350 V440 H0Z" fill="#1a1024" />
-      {/* torii */}
-      <g fill="#c8344b">
-        <rect x="230" y="215" width="14" height="140" /><rect x="356" y="215" width="14" height="140" />
-        <path d="M196 214 Q300 236 404 214 L412 196 Q300 218 188 196Z" />
-        <rect x="222" y="244" width="156" height="11" />
-      </g>
-      <rect x="292" y="218" width="16" height="26" fill="#c8344b" />
-      {/* lanterns */}
-      {[130, 470].map((x) => (
-        <g key={x} className="lantern-glow">
-          <circle cx={x} cy="300" r="46" fill="url(#glow)" opacity=".55" />
-          <rect x={x - 9} y="284" width="18" height="26" rx="6" fill="#ffb86b" />
-          <rect x={x - 1} y="310" width="2" height="48" fill="#241634" />
-        </g>
-      ))}
-      {/* sakura branch */}
-      <path d="M560 40 Q470 60 420 120" stroke="#3b2431" strokeWidth="5" fill="none" />
-      {[[500, 52], [470, 74], [440, 96], [430, 120], [520, 36], [488, 98]].map(([x, y], i) => (
-        <g key={i} transform={`translate(${x} ${y})`} fill="#f4a6c0">{[0, 72, 144, 216, 288].map((r) => <ellipse key={r} rx="5" ry="9" cy="-8" transform={`rotate(${r})`} />)}<circle r="3" fill="#ffd793" /></g>
-      ))}
-    </svg>
+    <span
+      aria-hidden="true"
+      className="grid h-9 w-9 shrink-0 place-items-center rounded-2xl border-2 border-[#343044]/15 bg-gradient-to-br from-[#F6C6B8] via-[#F4D98D] to-[#D9D0F0] shadow-sm"
+    >
+      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none">
+        <path
+          d="M12 4.5 C9.8 7 8 9 8 11.8 C8 14.3 9.7 16 12 16 C14.3 16 16 14.3 16 11.8 C16 9 14.2 7 12 4.5 Z"
+          fill="#343044"
+          fillOpacity="0.9"
+        />
+        <circle cx="12" cy="11.8" r="2.2" fill="#F4D98D" />
+        <line x1="12" y1="16" x2="12" y2="20" stroke="#343044" strokeWidth="1.6" strokeLinecap="round" />
+      </svg>
+    </span>
   );
 }
 
-const STEPS = [
-  { t: 'Create a room', d: 'Pick a nickname and an avatar. You get a private link with a long, unguessable ID.' },
-  { t: 'Send the link', d: 'Friends open it, choose a nickname and join. Rooms hold up to six people and expire after 24 hours.' },
-  { t: 'Share or press play', d: 'Share an anime browser tab or window live with audio, or load a direct MP4 or HLS stream to watch in sync.' }
-];
-const FEATURES = [
-  { i: MonitorUp, t: 'Live screen share, voice & cam', d: 'Share an anime tab or window with live audio, plus optional voice chat and webcam bubbles.' },
-  { i: Film, t: 'Synced MP4 & HLS playback', d: 'Play, pause, seek and late-join catch-up with gentle drift correction when using direct video URLs.' },
-  { i: MessagesSquare, t: 'Chat that follows you into fullscreen', d: 'Messages pop up over the video so you never miss a reply.' },
-  { i: Sparkles, t: 'Reactions with feeling', d: 'Floating emoji, plus special scenes for 😭 👑 🔥 🎉 💀 ❤️.' },
-  { i: Users, t: 'Shared watchlist & moments', d: 'Track what you plan to watch and bookmark timestamps worth rewatching.' }
-];
-
 export default function Landing() {
   const history = loadHistory();
-  const petals = useMemo(() => Array.from({ length: 14 }, (_, i) => ({ left: `${(i * 73) % 100}%`, d: `${9 + (i % 5) * 2}s`, delay: `${-(i * 1.7)}s` })), []);
-  return (
-    <div className="relative overflow-hidden">
-      {petals.map((p, i) => <span key={i} className="petal" style={{ left: p.left, animationDuration: p.d, animationDelay: p.delay }} aria-hidden />)}
-      <nav className="relative z-10 mx-auto flex max-w-6xl items-center justify-between px-5 py-5">
-        <Link to="/" className="flex items-center gap-2 font-display text-xl font-extrabold"><span aria-hidden>🌸</span> Anime Together</Link>
-        <div className="flex items-center gap-3"><ModeBadge /><Link to="/start?mode=join" className="btn-ghost hidden sm:inline-flex">Join</Link></div>
-      </nav>
 
-      <header className="relative z-10 mx-auto grid max-w-6xl items-center gap-10 px-5 pb-16 pt-6 md:grid-cols-2 md:pt-14">
-        <div>
-          <h1 className="font-display text-4xl font-extrabold leading-[1.1] sm:text-6xl">Watch anime with the people you miss, under the same lantern light.</h1>
-          <p className="mt-5 max-w-lg text-lg text-paper/75">A cozy private room for two or a few friends. Press play at the same moment, chat, react, and keep a list of what to watch next.</p>
-          <div className="mt-8 flex flex-wrap gap-3">
-            <Link to="/start?mode=create" className="btn-lantern px-7 py-3 text-base">Create watch party</Link>
-            <Link to="/start?mode=join" className="btn-ghost px-7 py-3 text-base">Join watch party</Link>
+  return (
+    <div className="landing-pastel min-h-screen overflow-x-hidden bg-[#FFF4E8] text-[#343044]">
+      {/* Warm Cream Navigation Bar */}
+      <header className="sticky top-0 z-30 border-b border-[#343044]/10 bg-[#FFF4E8]/90 backdrop-blur-md">
+        <nav
+          aria-label="Primary navigation"
+          className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8"
+        >
+          <Link
+            to="/"
+            className="inline-flex items-center gap-2.5 rounded-full py-1 pr-2 font-display text-lg font-extrabold tracking-tight text-[#343044] transition hover:opacity-85 sm:text-xl"
+          >
+            <PastelBrandMark />
+            <span>Anime Together</span>
+          </Link>
+
+          <div className="hidden items-center gap-6 text-xs font-extrabold text-[#56506B] md:flex">
+            <a href="#explore" className="transition hover:text-[#343044]">
+              Features
+            </a>
+            <a href="#preview" className="transition hover:text-[#343044]">
+              Room Demo
+            </a>
+            <a href="#seasons" className="transition hover:text-[#343044]">
+              Seasons
+            </a>
           </div>
-        </div>
-        <Hero />
+
+          <div className="flex items-center gap-2.5">
+            {/* Dark plum wrapper keeps ModeBadge legible cleanly without altering Lobby/Room styling */}
+            <div className="hidden rounded-full bg-[#343044] p-0.5 sm:inline-flex">
+              <ModeBadge />
+            </div>
+            <Link
+              to="/start?mode=join"
+              className="inline-flex min-h-[38px] items-center justify-center rounded-full border border-[#343044]/20 bg-[#FFFAF4] px-4 py-1.5 text-xs font-extrabold text-[#343044] transition hover:border-[#343044] hover:bg-[#F6C6B8]/40"
+            >
+              Join Room
+            </Link>
+          </div>
+        </nav>
       </header>
 
-      <section className="relative z-10 mx-auto max-w-6xl px-5 py-12">
-        <h2 className="font-display text-3xl font-bold">How it works</h2>
-        <ol className="mt-6 grid gap-4 md:grid-cols-3">
-          {STEPS.map((s, i) => (
-            <li key={s.t} className="panel p-6"><span className="font-display text-2xl text-lantern-400">{i + 1}</span><h3 className="mt-2 text-lg font-bold">{s.t}</h3><p className="mt-1 text-sm text-paper/70">{s.d}</p></li>
-          ))}
-        </ol>
-      </section>
+      <main>
+        {/* SECTION 1 — Hero (Warm Cream + Pastel Accents + Interactive Cozy Desk) */}
+        <section
+          aria-labelledby="hero-heading"
+          className="relative overflow-hidden bg-gradient-to-br from-[#FFF4E8] via-[#FDF2E9] to-[#F9EAE3] pb-14 pt-10 sm:pb-20 sm:pt-14 lg:pt-16"
+        >
+          {/* Restrained pastel corner wash */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0"
+            style={{
+              background:
+                'radial-gradient(540px 360px at 88% 12%, rgba(217, 208, 240, 0.45), transparent 70%), radial-gradient(460px 320px at 8% 85%, rgba(201, 220, 210, 0.42), transparent 70%)',
+            }}
+          />
 
-      <section className="relative z-10 mx-auto max-w-6xl px-5 py-12">
-        <h2 className="font-display text-3xl font-bold">Made for movie nights, not meetings</h2>
-        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {FEATURES.map(({ i: Icon, t, d }) => (
-            <div key={t} className="flex gap-4 rounded-3xl border border-white/10 bg-white/[.03] p-5">
-              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-sakura-400/20 text-sakura-300"><Icon size={22} /></span>
-              <div><h3 className="font-bold">{t}</h3><p className="mt-1 text-sm text-paper/70">{d}</p></div>
+          <div className="relative z-10 mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+            <div className="grid items-center gap-10 lg:grid-cols-[1.05fr_0.95fr] lg:gap-12">
+              {/* Hero Editorial Column */}
+              <div>
+                <div className="inline-flex items-center gap-2 rounded-full border border-[#343044]/12 bg-[#FFFAF4] px-3.5 py-1.5 text-xs font-extrabold text-[#343044] shadow-sm">
+                  <span aria-hidden="true">🌸</span>
+                  <span>Cozy anime watch parties with close friends</span>
+                </div>
+
+                <h1
+                  id="hero-heading"
+                  className="mt-5 font-display text-4xl font-extrabold leading-[1.08] tracking-tight text-[#343044] sm:text-5xl lg:text-[3.35rem]"
+                >
+                  Make movie night feel like sharing the same couch.
+                </h1>
+
+                <p className="mt-5 max-w-xl text-base leading-relaxed text-[#56506B] sm:text-lg">
+                  Create a private screening room in one click. Share your screen live with tab audio,
+                  talk over voice and webcams, play anime Bingo, and save favorite moments together.
+                </p>
+
+                {/* Primary Hero Actions */}
+                <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+                  <Link
+                    to="/start?mode=create"
+                    className="inline-flex min-h-[50px] items-center justify-center gap-2.5 rounded-full bg-[#343044] px-7 py-3 text-base font-extrabold text-[#FFF4E8] shadow-[0_14px_30px_-14px_rgba(52,48,68,0.65)] transition hover:-translate-y-0.5 hover:bg-[#433e57] active:translate-y-0 active:scale-[0.98]"
+                  >
+                    <span>Create Room</span>
+                    <span className="grid h-6 w-6 place-items-center rounded-full bg-[#F4D98D] text-[#343044]">
+                      <ArrowRight size={14} aria-hidden="true" />
+                    </span>
+                  </Link>
+
+                  <Link
+                    to="/start?mode=join"
+                    className="inline-flex min-h-[50px] items-center justify-center rounded-full border-2 border-[#343044]/20 bg-[#FFFAF4] px-7 py-3 text-base font-extrabold text-[#343044] transition hover:border-[#343044]/50 hover:bg-[#F6C6B8]/40 active:scale-[0.98]"
+                  >
+                    Join Room
+                  </Link>
+                </div>
+
+                {/* Mobile ModeBadge visibility & compact reassuring cues */}
+                <div className="mt-6 flex flex-wrap items-center gap-3 text-xs font-bold text-[#56506B]">
+                  <span className="inline-flex rounded-full bg-[#343044] p-0.5 sm:hidden">
+                    <ModeBadge />
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Share2 size={14} className="text-[#8a5b51]" aria-hidden="true" />
+                    Instant invite links
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <QrCode size={14} className="text-[#566d62]" aria-hidden="true" />
+                    Local QR sharing
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Users size={14} className="text-[#615685]" aria-hidden="true" />
+                    Private room IDs
+                  </span>
+                </div>
+              </div>
+
+              {/* Interactive Cozy Watch Desk Preview */}
+              <HeroCozyDesk />
             </div>
-          ))}
-        </div>
-      </section>
 
-      {history.length > 0 && (
-        <section className="relative z-10 mx-auto max-w-6xl px-5 py-12">
-          <h2 className="font-display text-3xl font-bold">Recently watched</h2>
-          <ul className="mt-5 flex flex-wrap gap-3">
-            {history.map((h) => <li key={h.title} className="rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm">{h.title}<span className="ml-2 text-paper/40">{new Date(h.at).toLocaleDateString()}</span></li>)}
-          </ul>
+            {/* Integrated 3-Step Passage along Hero bottom */}
+            <ol
+              aria-label="How watching together works"
+              className="mt-14 grid gap-4 sm:grid-cols-3"
+            >
+              {HOW_STEPS.map((step) => (
+                <li
+                  key={step.num}
+                  className="flex items-start gap-3.5 rounded-3xl border border-[#343044]/10 bg-[#FFFAF4]/90 p-5 shadow-sm"
+                >
+                  <span
+                    className={`tabular-nums grid h-9 w-9 shrink-0 place-items-center rounded-2xl text-xs font-extrabold text-[#343044] ${step.accent}`}
+                  >
+                    {step.num}
+                  </span>
+                  <div>
+                    <h2 className="font-display text-base font-extrabold text-[#343044]">
+                      {step.title}
+                    </h2>
+                    <p className="mt-1 text-xs leading-relaxed text-[#56506B]">{step.detail}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </div>
         </section>
-      )}
-      <footer className="relative z-10 px-5 py-10 text-center text-sm text-paper/50">Anime Together plays video you supply. It does not bypass DRM or streaming-service restrictions.</footer>
+
+        {/* SECTION 2 — Interactive Feature Discovery (Light Pastel Surface) */}
+        <FeatureDiscovery />
+
+        {/* SECTION 3 — Interactive Watch Party Experience (Deep Plum Cinematic Contrast) */}
+        <WatchPartyDemo />
+
+        {/* SECTION 4 — Interactive Seasonal Atmosphere (Light Dynamic Palette) */}
+        <SeasonalMoodShowcase />
+
+        {/* SECTION 5 — Memories, Polaroids, Ema & Real Watch History */}
+        <MemoriesScrapbook history={history} />
+
+        {/* SECTION 6 — Bright & Inviting Final CTA */}
+        <section
+          aria-labelledby="final-cta-heading"
+          className="relative overflow-hidden bg-gradient-to-r from-[#FDF0EB] via-[#FFF4E8] to-[#F2EFFB] py-16 text-[#343044] sm:py-20"
+        >
+          <div className="mx-auto max-w-4xl px-4 text-center sm:px-6">
+            <span className="inline-flex items-center gap-2 rounded-full border border-[#343044]/12 bg-[#FFFAF4] px-4 py-1 text-xs font-extrabold text-[#343044]">
+              <Sparkles size={13} className="text-[#c87d32]" aria-hidden="true" />
+              <span>Your lantern is waiting</span>
+            </span>
+
+            <h2
+              id="final-cta-heading"
+              className="mt-4 font-display text-3xl font-extrabold tracking-tight text-[#343044] sm:text-5xl"
+            >
+              Ready to start tonight’s watch party?
+            </h2>
+
+            <p className="mx-auto mt-4 max-w-xl text-sm leading-relaxed text-[#56506B] sm:text-base">
+              Set up your private room in seconds, grab the share link or QR code, and bring everyone
+              together around the screen.
+            </p>
+
+            <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row sm:items-center">
+              <Link
+                to="/start?mode=create"
+                className="inline-flex min-h-[50px] items-center justify-center gap-2.5 rounded-full bg-[#343044] px-8 py-3 text-base font-extrabold text-[#FFF4E8] shadow-[0_14px_30px_-14px_rgba(52,48,68,0.6)] transition hover:-translate-y-0.5 hover:bg-[#433e57] active:scale-[0.98]"
+              >
+                <span>Create Room</span>
+                <span className="grid h-6 w-6 place-items-center rounded-full bg-[#F4D98D] text-[#343044]">
+                  <ArrowRight size={14} aria-hidden="true" />
+                </span>
+              </Link>
+
+              <Link
+                to="/start?mode=join"
+                className="inline-flex min-h-[50px] items-center justify-center rounded-full border-2 border-[#343044]/20 bg-[#FFFAF4] px-8 py-3 text-base font-extrabold text-[#343044] transition hover:border-[#343044]/50 hover:bg-[#C9DCD2]/45 active:scale-[0.98]"
+              >
+                Join Room
+              </Link>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      {/* Cozy Cream Footer */}
+      <footer className="border-t border-[#343044]/10 bg-[#FFF4E8] text-[#343044]">
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 py-8 text-center text-xs text-[#56506B] sm:flex-row sm:px-6 sm:text-left lg:px-8">
+          <div className="flex flex-col gap-1">
+            <span className="font-display text-sm font-extrabold text-[#343044]">
+              Anime Together
+            </span>
+            <span>
+              Plays screen shares, local videos, and direct streams you supply. Does not bypass DRM
+              or streaming-service restrictions.
+            </span>
+          </div>
+          <div className="flex items-center gap-5 font-extrabold text-[#343044]">
+            <Link to="/start?mode=create" className="transition hover:opacity-70">
+              Create Room
+            </Link>
+            <Link to="/start?mode=join" className="transition hover:opacity-70">
+              Join Room
+            </Link>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

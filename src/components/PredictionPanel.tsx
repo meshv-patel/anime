@@ -57,18 +57,19 @@ export function ActivePredictionView({
 }: ActivePredictionViewProps) {
   const spoilerHidden = activePrediction.isSpoiler && !spoilerRevealed;
   return (
-    <div className="space-y-3 rounded-2xl bg-white/5 p-4">
+    <div className="space-y-3 rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] p-4">
       {/* Prediction Selector Tabs */}
       {predictions.length > 1 && (
-        <div className="flex gap-1 overflow-x-auto pb-1">
+        <div className="flex gap-1.5 overflow-x-auto pb-1">
           {predictions.map((p, idx) => (
             <button
               key={p.id}
+              type="button"
               onClick={() => onSelectPrediction(p.id)}
-              className={`rounded-full px-2.5 py-1 text-[11px] font-bold shrink-0 ${
+              className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
                 (activeId ?? predictions[0]?.id) === p.id
-                  ? 'bg-lantern-400 text-ink-950'
-                  : 'bg-white/10 text-paper/70 hover:bg-white/15'
+                  ? 'border-[#343044] bg-[#343044] text-[#FFF4E8]'
+                  : 'border-[#343044]/12 bg-[#FFFAF4] text-[#56506B] hover:border-[#343044]/30 hover:text-[#343044]'
               }`}
             >
               #{idx + 1} {p.status.toUpperCase()}
@@ -78,39 +79,39 @@ export function ActivePredictionView({
       )}
 
       {/* Question Banner (Safe status metadata always shown; spoiler text masked until revealed) */}
-      <div className="space-y-1">
+      <div className="space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
-          <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+          <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
             activePrediction.status === 'open'
-              ? 'bg-emerald-400/20 text-emerald-300'
+              ? 'border-[#343044]/10 bg-[#C9DCD2]/70 text-[#1F4B38]'
               : activePrediction.status === 'locked'
-              ? 'bg-amber-400/20 text-amber-300'
-              : activePrediction.status === 'revealed'
-              ? 'bg-cyan-400/20 text-cyan-300'
-              : 'bg-sakura-400/20 text-sakura-300'
+                ? 'border-[#343044]/10 bg-[#F4D98D]/70 text-[#343044]'
+                : activePrediction.status === 'revealed'
+                  ? 'border-[#343044]/10 bg-[#D9D0F0]/70 text-[#343044]'
+                  : 'border-[#343044]/10 bg-[#F6C6B8]/70 text-[#9F3A38]'
           }`}>
             ● {activePrediction.status}
           </span>
-          <span className="text-xs text-lantern-300 font-bold">+{activePrediction.pointsReward} pts</span>
+          <span className="text-xs font-bold text-[#946200] tabular-nums">+{activePrediction.pointsReward} pts</span>
           {activePrediction.isSpoiler && (
-            <span className="rounded-full bg-sakura-500/25 px-2 py-0.5 text-[10px] font-bold text-sakura-200">
+            <span className="rounded-full bg-[#F6C6B8]/55 px-2 py-0.5 text-[10px] font-bold text-[#9F3A38]">
               Spoiler
             </span>
           )}
         </div>
         {spoilerHidden ? (
-          <div className="mt-2 rounded-xl border border-sakura-400/30 bg-black/30 p-3 space-y-2">
-            <p className="text-xs text-paper/70">This prediction may contain episode spoilers.</p>
+          <div className="mt-2 space-y-2 rounded-xl border border-[#F6C6B8] bg-[#F6C6B8]/25 p-3">
+            <p className="text-xs text-[#343044]">This prediction may contain episode spoilers.</p>
             <button
               type="button"
               onClick={onRevealSpoiler}
-              className="inline-flex items-center gap-1.5 rounded-full bg-sakura-500/25 px-3 py-1 text-xs font-bold text-sakura-200 hover:bg-sakura-500/35"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-full border border-[#343044]/15 bg-[#FFFAF4] px-3 py-1 text-xs font-bold text-[#9F3A38] transition hover:bg-[#F6C6B8]/40 focus-visible:outline-2 focus-visible:outline-[#343044]"
             >
-              <EyeOff size={13} /> Click to reveal spoiler
+              <EyeOff size={13} aria-hidden="true" /> Click to reveal spoiler
             </button>
           </div>
         ) : (
-          <p className="font-display text-sm font-bold text-paper">{activePrediction.question}</p>
+          <p className="font-display text-sm font-bold text-[#343044]">{activePrediction.question}</p>
         )}
       </div>
 
@@ -129,14 +130,14 @@ export function ActivePredictionView({
                         type="button"
                         disabled={submitting}
                         onClick={() => onSubmitChoice(activePrediction.id, opt.text)}
-                        className={`flex items-center justify-between rounded-xl px-3 py-2 text-xs font-bold transition ${
+                        className={`flex min-h-[38px] items-center justify-between rounded-xl border px-3.5 py-2 text-left text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
                           isSelected
-                            ? 'bg-lantern-400 text-ink-950 ring-2 ring-lantern-300'
-                            : 'bg-white/10 text-paper/80 hover:bg-white/15'
+                            ? 'border-[#343044] bg-[#343044] text-[#FFF4E8] shadow-sm'
+                            : 'border-[#343044]/12 bg-[#FFFAF4] text-[#343044] hover:border-[#343044]/35 hover:bg-[#F4D98D]/25'
                         }`}
                       >
                         <span>{opt.text}</span>
-                        {isSelected && <Check size={14} />}
+                        {isSelected && <Check size={14} className="text-[#F4D98D]" aria-hidden="true" />}
                       </button>
                     );
                   })}
@@ -144,7 +145,7 @@ export function ActivePredictionView({
               ) : (
                 <div className="flex gap-2">
                   <input
-                    className="field py-2 text-xs"
+                    className="field bg-[#FFFAF4] py-2 text-xs"
                     placeholder="Enter your prediction…"
                     maxLength={200}
                     value={textDraft}
@@ -153,9 +154,10 @@ export function ActivePredictionView({
                     disabled={submitting}
                   />
                   <button
+                    type="button"
                     onClick={() => onSubmitText(activePrediction.id)}
                     disabled={!textDraft.trim() || submitting}
-                    className="btn-lantern !px-4 text-xs font-bold"
+                    className="btn min-h-[38px] shrink-0 bg-[#343044] !px-4 text-xs font-extrabold text-[#FFF4E8] hover:bg-[#46415c]"
                   >
                     {submitting ? 'Saving…' : myAnswer ? 'Update' : 'Lock in'}
                   </button>
@@ -163,22 +165,22 @@ export function ActivePredictionView({
               )}
 
               {myAnswer && (
-                <p className="text-xs text-emerald-300 flex items-center gap-1">
-                  <Check size={13} /> Your prediction is recorded. You may change it until submissions lock.
+                <p className="flex items-center gap-1 text-xs font-semibold text-[#1F4B38]">
+                  <Check size={13} aria-hidden="true" /> Your prediction is recorded. You may change it until submissions lock.
                 </p>
               )}
               {!isHost && (
-                <p className="text-[11px] text-paper/50">Host controls when voting locks and answers are revealed.</p>
+                <p className="text-[11px] text-[#56506B]">Host controls when voting locks and answers are revealed.</p>
               )}
             </div>
           )}
 
           {/* Locked State Warning */}
           {activePrediction.status === 'locked' && (
-            <div className="rounded-xl bg-amber-400/10 p-3 text-xs text-amber-200">
-              <p className="font-bold flex items-center gap-1.5"><Lock size={13} /> Submissions are locked!</p>
-              <p className="mt-0.5 text-paper/70">
-                Your prediction: <span className="font-bold text-lantern-300">{myAnswer || 'None submitted'}</span>.{' '}
+            <div className="rounded-xl border border-[#F4D98D] bg-[#F4D98D]/35 p-3 text-xs text-[#343044]">
+              <p className="flex items-center gap-1.5 font-bold"><Lock size={13} aria-hidden="true" /> Submissions are locked!</p>
+              <p className="mt-0.5 text-[#56506B]">
+                Your prediction: <span className="font-bold text-[#343044]">{myAnswer || 'None submitted'}</span>.{' '}
                 {isHost ? 'Reveal answers or declare the winning outcome below.' : 'Waiting for the host to reveal all answers.'}
               </p>
             </div>
@@ -191,9 +193,9 @@ export function ActivePredictionView({
             );
             return (
               <div className="space-y-2 pt-2">
-                <h5 className="text-xs font-bold text-paper/70 uppercase">Submissions ({activeAnswers.length})</h5>
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[#56506B]">Submissions ({activeAnswers.length})</h5>
                 {activeAnswers.length === 0 ? (
-                  <p className="text-xs text-paper/50">No answers were submitted for this round.</p>
+                  <p className="text-xs text-[#56506B]">No answers were submitted for this round.</p>
                 ) : (
                   <ul className="space-y-1.5">
                     {activeAnswers.map((ans) => {
@@ -209,10 +211,10 @@ export function ActivePredictionView({
                       return (
                         <li
                           key={ans.id}
-                          className={`flex items-center justify-between rounded-xl px-3 py-2 text-xs ${
+                          className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs ${
                             isWinner
-                              ? 'bg-emerald-400/25 ring-1 ring-emerald-300 text-emerald-200 font-bold'
-                              : 'bg-white/5 text-paper/80'
+                              ? 'border-[#343044]/15 bg-[#C9DCD2]/70 font-bold text-[#1F4B38]'
+                              : 'border-[#343044]/10 bg-[#FFFAF4] text-[#343044]'
                           }`}
                         >
                           <div className="flex items-center gap-2">
@@ -227,10 +229,10 @@ export function ActivePredictionView({
                 )}
 
                 {activePrediction.winningOption && (
-                  <div className="rounded-xl bg-sakura-500/20 p-2 text-center text-xs text-sakura-200">
-                    Winning Outcome: <strong className="text-lantern-300">{activePrediction.winningOption}</strong>
+                  <div className="rounded-xl border border-[#F6C6B8] bg-[#F6C6B8]/35 p-2.5 text-center text-xs text-[#343044]">
+                    Winning Outcome: <strong className="text-[#343044]">{activePrediction.winningOption}</strong>
                     {activePrediction.status === 'resolved' && activeAnswers.length > 0 && !anyWinner && (
-                      <span className="block text-[11px] text-paper/70 mt-0.5">No exact matching answers scored points.</span>
+                      <span className="mt-0.5 block text-[11px] text-[#56506B]">No exact matching answers scored points.</span>
                     )}
                   </div>
                 )}
@@ -240,36 +242,39 @@ export function ActivePredictionView({
 
           {/* Host Admin Controls */}
           {isHost && activePrediction.status !== 'resolved' && activePrediction.status !== 'cancelled' && (
-            <div className="space-y-3 border-t border-white/10 pt-3">
+            <div className="space-y-3 border-t border-[#343044]/10 pt-3">
               {activePrediction.status === 'open' && (
                 <button
+                  type="button"
                   disabled={moderating}
                   onClick={() => onLock(activePrediction.id)}
-                  className="btn-ghost py-1.5 text-xs text-amber-300 flex items-center gap-1"
+                  className="btn min-h-[34px] border border-[#343044]/15 bg-[#FFFAF4] px-3.5 py-1.5 text-xs font-bold text-[#343044] hover:bg-[#F4D98D]/45"
                 >
-                  <Lock size={13} /> {moderating ? 'Locking…' : 'Lock Submissions'}
+                  <Lock size={13} aria-hidden="true" /> {moderating ? 'Locking…' : 'Lock Submissions'}
                 </button>
               )}
               {activePrediction.status === 'locked' && (
                 <button
+                  type="button"
                   disabled={moderating || resolving}
                   onClick={() => onRevealAnswers(activePrediction.id)}
-                  className="btn-ghost py-1.5 text-xs text-cyan-300 flex items-center gap-1"
+                  className="btn min-h-[34px] border border-[#343044]/15 bg-[#FFFAF4] px-3.5 py-1.5 text-xs font-bold text-[#343044] hover:bg-[#D9D0F0]/55"
                 >
-                  <Eye size={13} /> {moderating ? 'Revealing…' : 'Reveal Answers'}
+                  <Eye size={13} aria-hidden="true" /> {moderating ? 'Revealing…' : 'Reveal Answers'}
                 </button>
               )}
               {(activePrediction.status === 'revealed' || activePrediction.status === 'locked') && (
                 <div className="w-full space-y-2 pt-1">
-                  <p className="text-xs font-bold text-paper/70">Declare Winning Outcome:</p>
+                  <p className="text-xs font-bold text-[#343044]">Declare Winning Outcome:</p>
                   {activePrediction.kind === 'choice' ? (
                     <div className="flex flex-wrap gap-1.5">
                       {activePrediction.options.map((opt) => (
                         <button
                           key={opt.id}
+                          type="button"
                           disabled={resolving || moderating}
                           onClick={() => onResolve(activePrediction.id, opt.text)}
-                          className="rounded-full bg-emerald-400/20 px-3 py-1 text-xs font-bold text-emerald-300 hover:bg-emerald-400/30 disabled:opacity-40"
+                          className="min-h-[32px] rounded-full border border-[#343044]/15 bg-[#C9DCD2]/70 px-3 py-1 text-xs font-bold text-[#1F4B38] transition hover:bg-[#C9DCD2] disabled:opacity-40"
                         >
                           ✓ {opt.text}
                         </button>
@@ -285,7 +290,7 @@ export function ActivePredictionView({
                               type="button"
                               disabled={resolving || moderating}
                               onClick={() => onResolve(activePrediction.id, ansText)}
-                              className="rounded-full bg-emerald-400/20 px-3 py-1 text-xs font-bold text-emerald-300 hover:bg-emerald-400/30 disabled:opacity-40"
+                              className="min-h-[32px] rounded-full border border-[#343044]/15 bg-[#C9DCD2]/70 px-3 py-1 text-xs font-bold text-[#1F4B38] transition hover:bg-[#C9DCD2] disabled:opacity-40"
                             >
                               ✓ {ansText}
                             </button>
@@ -294,7 +299,7 @@ export function ActivePredictionView({
                       )}
                       <div className="flex gap-2">
                         <input
-                          className="field py-1.5 text-xs"
+                          className="field bg-[#FFFAF4] py-1.5 text-xs"
                           placeholder="Type exact winning outcome (case-sensitive)…"
                           maxLength={200}
                           value={customOutcome}
@@ -306,7 +311,7 @@ export function ActivePredictionView({
                           type="button"
                           disabled={!customOutcome.trim() || resolving || moderating}
                           onClick={() => onResolve(activePrediction.id, customOutcome)}
-                          className="btn-lantern !px-3.5 !py-1.5 text-xs font-bold"
+                          className="btn min-h-[36px] shrink-0 bg-[#343044] !px-3.5 !py-1.5 text-xs font-extrabold text-[#FFF4E8] hover:bg-[#46415c]"
                         >
                           {resolving ? 'Resolving…' : 'Resolve'}
                         </button>
@@ -490,38 +495,45 @@ export function PredictionPanel({
   return (
     <div className="space-y-4 p-4 text-sm">
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-white/10 pb-3">
+      <div className="flex items-center justify-between gap-2 border-b border-[#343044]/10 pb-3">
         <div>
-          <h3 className="font-display text-base font-bold text-lantern-300 flex items-center gap-2">
-            <Trophy size={18} className="text-lantern-400" /> Episode Predictions
+          <h3 className="flex items-center gap-2 font-display text-base font-extrabold text-[#343044]">
+            <Trophy size={17} className="text-[#946200]" aria-hidden="true" /> Episode Predictions
           </h3>
-          <p className="text-xs text-paper/60">Predict what happens next and climb the room leaderboard!</p>
+          <p className="text-xs text-[#56506B]">Predict what happens next and climb the room leaderboard!</p>
         </div>
 
         <button
+          type="button"
           onClick={() => setShowForm(!showForm)}
-          className={`flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-bold transition ${
-            showForm ? 'bg-sakura-400 text-ink-950' : 'bg-white/10 hover:bg-white/15'
+          className={`inline-flex min-h-[34px] items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
+            showForm
+              ? 'border-[#343044]/15 bg-[#F6C6B8] text-[#343044]'
+              : 'border-[#343044]/15 bg-[#FFF4E8] text-[#343044] hover:bg-[#F4D98D]/45'
           }`}
         >
-          <Plus size={14} /> New
+          <Plus size={14} aria-hidden="true" /> New
         </button>
       </div>
 
-      {error && <p role="alert" className="rounded-xl bg-sakura-500/20 px-3 py-2 text-xs text-sakura-200">{formatUserFriendlyError(error)}</p>}
+      {error && (
+        <p role="alert" className="rounded-xl border border-[#F6C6B8] bg-[#F6C6B8]/35 px-3 py-2 text-xs font-medium text-[#9F3A38]">
+          {formatUserFriendlyError(error)}
+        </p>
+      )}
 
       {celebrating && (
-        <div className="animate-bounce rounded-2xl bg-gradient-to-r from-lantern-400 via-amber-300 to-sakura-400 p-3 text-center font-display font-extrabold text-ink-950 shadow-lg">
+        <div className="rounded-2xl border border-[#F4D98D] bg-[#F4D98D]/45 p-3 text-center font-display text-sm font-extrabold text-[#343044] shadow-sm">
           🎉 CORRECT PREDICTION! POINTS AWARDED! 🎉
         </div>
       )}
 
       {/* Creation Form */}
       {showForm && (
-        <div className="space-y-3 rounded-2xl border border-white/10 bg-ink-900/80 p-4">
-          <h4 className="font-bold text-xs text-paper/80 uppercase tracking-wider">Create New Prediction</h4>
+        <div className="space-y-3 rounded-2xl border border-[#343044]/12 bg-[#FFF4E8] p-4">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[#343044]">Create New Prediction</h4>
           <input
-            className="field py-2 text-xs"
+            className="field bg-[#FFFAF4] py-2 text-xs"
             placeholder="e.g. Will Tanjiro land the final strike this episode?"
             maxLength={200}
             value={question}
@@ -532,8 +544,10 @@ export function PredictionPanel({
             <button
               type="button"
               onClick={() => setKind('choice')}
-              className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
-                kind === 'choice' ? 'bg-lantern-400 text-ink-950' : 'bg-white/10'
+              className={`min-h-[34px] rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                kind === 'choice'
+                  ? 'border-[#343044] bg-[#343044] text-[#FFF4E8]'
+                  : 'border-[#343044]/15 bg-[#FFFAF4] text-[#343044] hover:border-[#343044]/30'
               }`}
             >
               Multiple Choice
@@ -541,8 +555,10 @@ export function PredictionPanel({
             <button
               type="button"
               onClick={() => setKind('text')}
-              className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
-                kind === 'text' ? 'bg-lantern-400 text-ink-950' : 'bg-white/10'
+              className={`min-h-[34px] rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                kind === 'text'
+                  ? 'border-[#343044] bg-[#343044] text-[#FFF4E8]'
+                  : 'border-[#343044]/15 bg-[#FFFAF4] text-[#343044] hover:border-[#343044]/30'
               }`}
             >
               Custom Text
@@ -551,11 +567,11 @@ export function PredictionPanel({
 
           {kind === 'choice' && (
             <div className="space-y-2">
-              <label className="text-xs font-bold text-paper/70">Options</label>
+              <label className="text-xs font-bold text-[#343044]">Options</label>
               {options.map((opt, i) => (
                 <div key={i} className="flex gap-2">
                   <input
-                    className="field py-1.5 text-xs"
+                    className="field bg-[#FFFAF4] py-1.5 text-xs"
                     value={opt}
                     onChange={(e) => updateOption(i, e.target.value)}
                   />
@@ -563,7 +579,8 @@ export function PredictionPanel({
                     <button
                       type="button"
                       onClick={() => setOptions(options.filter((_, idx) => idx !== i))}
-                      className="text-paper/40 hover:text-sakura-300"
+                      className="px-2 text-[#56506B] hover:text-[#9F3A38]"
+                      aria-label={`Remove option ${i + 1}`}
                     >
                       ×
                     </button>
@@ -574,7 +591,7 @@ export function PredictionPanel({
                 <button
                   type="button"
                   onClick={addOption}
-                  className="text-xs text-lantern-300 hover:underline"
+                  className="text-xs font-bold text-[#343044] underline decoration-[#F4D98D] decoration-2"
                 >
                   + Add another option
                 </button>
@@ -583,22 +600,22 @@ export function PredictionPanel({
           )}
 
           <div className="flex items-center justify-between gap-4 pt-1">
-            <label className="flex items-center gap-2 text-xs">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#343044]">
               <input
                 type="checkbox"
                 checked={isSpoiler}
                 onChange={(e) => setIsSpoiler(e.target.checked)}
-                className="h-4 w-4"
+                className="h-4 w-4 accent-[#343044]"
               />
               <span>Spoiler question</span>
             </label>
 
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex items-center gap-2 text-xs text-[#56506B]">
               <span>Reward:</span>
               <select
                 value={pointsReward}
                 onChange={(e) => setPointsReward(Number(e.target.value))}
-                className="rounded-lg bg-ink-950 px-2 py-1"
+                className="rounded-lg border border-[#343044]/15 bg-[#FFFAF4] px-2.5 py-1 text-xs font-bold text-[#343044]"
               >
                 <option value={10}>10 pts</option>
                 <option value={20}>20 pts</option>
@@ -607,13 +624,14 @@ export function PredictionPanel({
             </div>
           </div>
 
-          {formError && <p role="alert" className="text-xs text-sakura-300">{formError}</p>}
+          {formError && <p role="alert" className="text-xs font-medium text-[#9F3A38]">{formError}</p>}
 
           <div className="flex gap-2 pt-2">
             <button
+              type="button"
               onClick={() => void handleCreate()}
               disabled={!question.trim() || creating}
-              className="btn-lantern flex-1 py-2 text-xs font-bold"
+              className="btn min-h-[38px] flex-1 bg-[#343044] py-2 text-xs font-extrabold text-[#FFF4E8] hover:bg-[#46415c]"
             >
               {creating ? 'Posting…' : 'Post Prediction'}
             </button>
@@ -621,7 +639,7 @@ export function PredictionPanel({
               type="button"
               disabled={creating}
               onClick={() => { setFormError(''); setShowForm(false); }}
-              className="btn-ghost py-2 text-xs"
+              className="btn min-h-[38px] border border-[#343044]/15 bg-[#FFFAF4] py-2 text-xs font-bold text-[#343044] hover:bg-[#F6C6B8]/35"
             >
               Cancel
             </button>
@@ -656,36 +674,36 @@ export function PredictionPanel({
           onResolve={(predId, winOpt) => void handleResolve(predId, winOpt)}
         />
       ) : (
-        <div className="py-6 text-center text-paper/50 text-xs">
-          <HelpCircle size={24} className="mx-auto mb-2 opacity-40" />
-          No predictions active yet. Click "+ New" above to post the first prediction!
+        <div className="rounded-2xl border border-[#343044]/10 bg-[#FFF4E8] px-4 py-8 text-center text-xs text-[#56506B]">
+          <HelpCircle size={22} className="mx-auto mb-2 text-[#56506B]" aria-hidden="true" />
+          No predictions active yet. Click &quot;+ New&quot; above to post the first prediction!
         </div>
       )}
 
       {/* Room Scoreboard / Leaderboard */}
-      <div className="space-y-2 border-t border-white/10 pt-4">
-        <h4 className="font-display text-xs font-bold text-paper/80 uppercase tracking-wider flex items-center gap-1.5">
-          <Trophy size={14} className="text-lantern-400" /> Room Scoreboard
+      <div className="space-y-2 border-t border-[#343044]/10 pt-4">
+        <h4 className="flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#343044]">
+          <Trophy size={14} className="text-[#946200]" aria-hidden="true" /> Room Scoreboard
         </h4>
 
         {leaderboard.length === 0 ? (
-          <p className="text-xs text-paper/50">No scores recorded yet. Win predictions or complete bingos to earn points!</p>
+          <p className="text-xs text-[#56506B]">No scores recorded yet. Win predictions or complete bingos to earn points!</p>
         ) : (
           <ul className="space-y-1.5">
             {leaderboard.map((sc, i) => (
               <li
                 key={sc.userId}
-                className="flex items-center justify-between rounded-xl bg-white/5 px-3 py-1.5 text-xs"
+                className="flex items-center justify-between rounded-xl border border-[#343044]/10 bg-[#FFF4E8] px-3 py-2 text-xs"
               >
                 <div className="flex items-center gap-2">
-                  <span className="font-extrabold text-lantern-300 w-4">{i + 1}.</span>
+                  <span className="w-4 font-extrabold tabular-nums text-[#946200]">{i + 1}.</span>
                   <Avatar value={sc.avatar ?? ''} size={20} />
-                  <span className="font-bold">{sc.nickname}</span>
+                  <span className="font-bold text-[#343044]">{sc.nickname}</span>
                 </div>
-                <div className="flex items-center gap-3 text-paper/70">
+                <div className="flex items-center gap-3 text-[#56506B] tabular-nums">
                   <span title="Predictions won">🎯 {sc.predictionsWon}</span>
                   <span title="Bingos won">🌸 {sc.bingosWon}</span>
-                  <span className="font-extrabold text-lantern-300">{sc.score} pts</span>
+                  <span className="font-extrabold text-[#343044]">{sc.score} pts</span>
                 </div>
               </li>
             ))}

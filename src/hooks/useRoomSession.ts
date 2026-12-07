@@ -249,6 +249,7 @@ export interface RoomAuthorityDeps {
   onRoomUpdated: (room: RoomInfo) => void;
   onHostOnlyUpdated: (hostOnly: boolean) => void;
   onAuthorityChange?: (verified: boolean) => void;
+  onPresenceSynced?: (synced: boolean) => void;
   onRequestState: () => void;
   onNotifyHostChanged: () => void;
   onRoomExpired?: (message: string) => void;
@@ -264,6 +265,7 @@ export interface RoomAuthorityController {
   getRoom: () => RoomInfo;
   getLifecyclePhase: () => ConnectionLifecyclePhase;
   isAuthorityVerified: () => boolean;
+  isPresenceSynced: () => boolean;
   isHost: () => boolean;
   canControl: () => boolean;
   getHostMissingCount: () => number;
@@ -353,6 +355,12 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
     if (authorityVerified === verified) return;
     authorityVerified = verified;
     deps.onAuthorityChange?.(verified);
+  };
+
+  const setFreshPresence = (synced: boolean) => {
+    if (hasFreshPresence === synced) return;
+    hasFreshPresence = synced;
+    deps.onPresenceSynced?.(synced);
   };
 
   const clearInitialRequestTimer = () => {
@@ -1096,6 +1104,7 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
     getRoom: () => currentRoom,
     getLifecyclePhase: () => connLifecycle,
     isAuthorityVerified: () => authorityVerified,
+    isPresenceSynced: () => hasFreshPresence,
     isHost: () => authorityVerified && currentRoom.hostId === deps.userId,
     canControl: () => authorityVerified && (!currentRoom.hostOnly || currentRoom.hostId === deps.userId),
     getHostMissingCount: () => hostMissing,
@@ -1127,7 +1136,7 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
       if (disposed) return;
       if (status !== 'connected') {
         hostMissing = 0;
-        hasFreshPresence = false;
+        setFreshPresence(false);
         pendingInitialStateRequest = false;
         clearInitialRequestTimer();
         if (status === 'connecting' && connLifecycle === 'awaiting_initial_connect') {
@@ -1172,8 +1181,9 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
     handlePresenceChange: (peers: Peer[]) => {
       if (disposed) return;
       const clientId = deps.getClientId();
-      if (deps.getStatus() === 'connected' && peers.some((p) => p.clientId === clientId)) {
-        hasFreshPresence = true;
+      const synced = deps.getStatus() === 'connected' && peers.some((p) => p.clientId === clientId);
+      setFreshPresence(synced);
+      if (synced) {
         flushInitialStateRequest();
       }
     },
@@ -1252,7 +1262,7 @@ export function createRoomAuthorityController(deps: RoomAuthorityDeps): RoomAuth
       claimInFlight = null;
       pendingEpochConvergence = null;
       hostMissing = 0;
-      hasFreshPresence = false;
+      setFreshPresence(false);
     }
   };
 }
@@ -1400,6 +1410,7 @@ export interface WireRoomSessionParams {
   onRoomUpdated: (room: RoomInfo) => void;
   onHostOnlyUpdated: (hostOnly: boolean) => void;
   onAuthorityChange: (verified: boolean) => void;
+  onPresenceSynced?: (synced: boolean) => void;
   onPeersUpdated: (peers: Peer[]) => void;
   onStatusUpdated: (status: ConnStatus) => void;
   onSourceUpdated: (source: MediaSource | null) => void;
@@ -1489,6 +1500,10 @@ export function wireRoomSessionRuntime(params: WireRoomSessionParams): {
       if (isDisposed()) return;
       params.onAuthorityChange(verified);
       media?.handleAuthorityUpdate?.();
+    },
+    onPresenceSynced: (synced) => {
+      if (isDisposed()) return;
+      params.onPresenceSynced?.(synced);
     },
     onRequestState: () => sync.requestState(),
     onNotifyHostChanged: () => transport.send('host', {}),
@@ -1608,6 +1623,79 @@ export function wireRoomSessionRuntime(params: WireRoomSessionParams): {
   return { authority, sync, media, cleanup };
 }
 
+// Serialize initial host key setup across React StrictMode remounts so concurrent
+// mounts do not generate or register competing ECDSA keypairs on the same room epoch.
+const initialHostKeySyncs = new Map<string, Promise<{ room: RoomInfo; registeredNewKey: boolean } | null>>();
+
+function syncInitialHostKeyCoalesced(params: {
+  roomId: string;
+  userId: string;
+  room: RoomInfo;
+  getHostKeyHandle: (roomId: string) => Promise<HostKeyHandleLike | null>;
+  generateHostKeyHandle: (roomId: string) => Promise<HostKeyHandleLike>;
+  registerHostPubKey: (roomId: string, pubkey: string, epoch: number) => Promise<RoomInfo>;
+  isStale: () => boolean;
+}): Promise<{ room: RoomInfo; registeredNewKey: boolean } | null> {
+  const key = `${params.roomId}:${params.userId}:${params.room.hostEpoch ?? 1}`;
+  const existing = initialHostKeySyncs.get(key);
+  if (existing) {
+    return existing;
+  }
+  const task = syncAuthoritativeHostKey({
+    ...params,
+    // Never abort a shared initial key registration mid-flight on StrictMode cleanup;
+    // the caller inspects its own `isStale()` / `disposed` flag after awaiting.
+    isStale: () => false
+  }).finally(() => {
+    if (initialHostKeySyncs.get(key) === task) {
+      initialHostKeySyncs.delete(key);
+    }
+  });
+  initialHostKeySyncs.set(key, task);
+  return task;
+}
+
+/**
+ * Determine whether the current client is fully ready to initiate host screen sharing.
+ * UI controls must remain disabled until host key verification, live transport connection,
+ * Realtime Presence synchronization, and authoritative host-client resolution all hold.
+ */
+export function resolveHostScreenShareReadiness(params: {
+  isHost: boolean;
+  hostPubkey?: string | null;
+  status: ConnStatus;
+  presenceSynced: boolean;
+  peers: Peer[];
+  hostId: string | null | undefined;
+  authorityVerified: boolean;
+  currentUserId?: string;
+  myClientId?: string;
+}): { ready: boolean; authoritativeHostClientId: string | null; reason: HostClientResolutionReason | 'not-host' | 'not-connected' | 'presence-pending' | 'host-client-mismatch' } {
+  if (!params.isHost || !params.hostPubkey) {
+    return { ready: false, authoritativeHostClientId: null, reason: 'not-host' };
+  }
+  if (params.status !== 'connected') {
+    return { ready: false, authoritativeHostClientId: null, reason: 'not-connected' };
+  }
+  if (!params.presenceSynced) {
+    return { ready: false, authoritativeHostClientId: null, reason: 'presence-pending' };
+  }
+  const resolution = resolveAuthoritativeHostClientId({
+    peers: params.peers,
+    hostId: params.hostId,
+    authorityVerified: params.authorityVerified,
+    currentUserId: params.currentUserId,
+    myClientId: params.myClientId
+  });
+  if (!resolution.clientId) {
+    return { ready: false, authoritativeHostClientId: null, reason: resolution.reason };
+  }
+  if (!params.myClientId || resolution.clientId !== params.myClientId) {
+    return { ready: false, authoritativeHostClientId: resolution.clientId, reason: 'host-client-mismatch' };
+  }
+  return { ready: true, authoritativeHostClientId: resolution.clientId, reason: 'resolved' };
+}
+
 /** Central lifecycle owner: join → transport → sync → media → heartbeat/host-monitor → cleanup. One subscription per room. */
 export function useRoomSession(roomId: string, profile: Profile) {
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -1619,6 +1707,8 @@ export function useRoomSession(roomId: string, profile: Profile) {
   const [source, setSource] = useState<MediaSource | null>(null);
   const [hostOnly, setHostOnlyState] = useState(false);
   const [authorityVerified, setAuthorityVerified] = useState(true);
+  const [presenceSynced, setPresenceSynced] = useState(false);
+  const [hostKeyError, setHostKeyError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
 
   const roomRef = useRef<RoomInfo | null>(null);
@@ -1632,6 +1722,7 @@ export function useRoomSession(roomId: string, profile: Profile) {
   useEffect(() => {
     let disposed = false;
     let cleanup = () => {};
+    setPresenceSynced(false);
     (async () => {
       try {
         const userId = await api.ensureUser();
@@ -1647,10 +1738,11 @@ export function useRoomSession(roomId: string, profile: Profile) {
         if (disposed) return;
 
         let initialAuthorityVerified = true;
+        let initialHostKeyErr: string | null = null;
         // If this client is the room host, ensure non-extractable asymmetric ECDSA key handle is registered
         if (info.hostId === userId) {
           try {
-            const synced = await syncAuthoritativeHostKey({
+            const synced = await syncInitialHostKeyCoalesced({
               roomId,
               userId,
               room: info,
@@ -1665,6 +1757,7 @@ export function useRoomSession(roomId: string, profile: Profile) {
             }
           } catch (e) {
             initialAuthorityVerified = false;
+            initialHostKeyErr = e instanceof Error && e.message.trim() ? e.message.trim() : 'Could not verify host signing key';
             console.warn('[security] Could not register host public key', e);
           }
         }
@@ -1672,6 +1765,7 @@ export function useRoomSession(roomId: string, profile: Profile) {
         roomRef.current = info;
         setRoom(info);
         setAuthorityVerified(initialAuthorityVerified);
+        setHostKeyError(initialAuthorityVerified ? null : initialHostKeyErr);
         if (typeof info.hostOnly === 'boolean') {
           hostOnlyRef.current = info.hostOnly;
           setHostOnlyState(info.hostOnly);
@@ -1692,7 +1786,11 @@ export function useRoomSession(roomId: string, profile: Profile) {
           isDisposed: () => disposed,
           onRoomUpdated: setRoom,
           onHostOnlyUpdated: setHostOnlyState,
-          onAuthorityChange: setAuthorityVerified,
+          onAuthorityChange: (verified) => {
+            setAuthorityVerified(verified);
+            if (verified) setHostKeyError(null);
+          },
+          onPresenceSynced: setPresenceSynced,
           onPeersUpdated: setPeers,
           onStatusUpdated: setStatus,
           onSourceUpdated: setSource,
@@ -1717,8 +1815,29 @@ export function useRoomSession(roomId: string, profile: Profile) {
     return () => { disposed = true; cleanup(); };
   }, [roomId]);
 
-  const isHost = authorityVerified && !!session && room?.hostId === session.userId;
+  const isRoomOwner = !!session && room?.hostId === session.userId;
+  const isHost = authorityVerified && isRoomOwner;
+  const hostAuthPending = isRoomOwner && !authorityVerified;
   const canControl = authorityVerified && (!hostOnly || isHost);
+  const screenShareReadiness = resolveHostScreenShareReadiness({
+    isHost,
+    hostPubkey: room?.hostPubkey,
+    status,
+    presenceSynced,
+    peers,
+    hostId: room?.hostId,
+    authorityVerified,
+    currentUserId: session?.userId,
+    myClientId: session?.transport.clientId
+  });
+  const canShareScreen = screenShareReadiness.ready;
+
+  const retryHostAuthority = useCallback(() => {
+    setHostKeyError(null);
+    if (authorityRef.current) {
+      void authorityRef.current.reconcileRoom('host');
+    }
+  }, []);
 
   const setHostOnly = useCallback(async (v: boolean) => {
     if (!session || !isHost) return;
@@ -1795,5 +1914,26 @@ export function useRoomSession(roomId: string, profile: Profile) {
     };
   }, [session, roomId, isHost, syncStatus, status, peers]);
 
-  return { phase, error, room, session, peers, status, source, hostOnly, syncStatus, isHost, canControl, setHostOnly, transferHost, getDiagnostics };
+  return {
+    phase,
+    error,
+    room,
+    session,
+    peers,
+    status,
+    source,
+    hostOnly,
+    syncStatus,
+    isHost,
+    isRoomOwner,
+    hostAuthPending,
+    hostKeyError,
+    presenceSynced,
+    canShareScreen,
+    canControl,
+    retryHostAuthority,
+    setHostOnly,
+    transferHost,
+    getDiagnostics
+  };
 }

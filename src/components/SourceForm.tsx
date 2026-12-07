@@ -1,4 +1,4 @@
-import { Link2, Sparkles, Upload } from 'lucide-react';
+import { Link2, Upload } from 'lucide-react';
 import { useState } from 'react';
 import type { MediaSource } from '../lib/types';
 
@@ -31,7 +31,7 @@ export function SourceForm({ canControl, onLoad, onLocal }: { canControl: boolea
         }}
       >
         <input
-          className="field py-2.5"
+          className="field py-2.5 text-xs sm:text-sm"
           placeholder="Direct MP4 or HLS (.m3u8) URL"
           aria-label="Video URL"
           value={url}
@@ -39,7 +39,7 @@ export function SourceForm({ canControl, onLoad, onLocal }: { canControl: boolea
           disabled={!canControl}
         />
         <input
-          className="field py-2.5"
+          className="field py-2.5 text-xs sm:text-sm"
           placeholder="Title / episode (optional)"
           aria-label="Title"
           value={title}
@@ -47,14 +47,19 @@ export function SourceForm({ canControl, onLoad, onLocal }: { canControl: boolea
           onChange={(e) => setTitle(e.target.value)}
           disabled={!canControl}
         />
-        <button type="submit" className="btn-lantern" disabled={!canControl || !url.trim()}>
-          <Link2 size={16} /> Load URL
+        <button
+          type="submit"
+          className="btn min-h-[42px] bg-[#343044] text-[#FFF4E8] hover:bg-[#46415c]"
+          disabled={!canControl || !url.trim()}
+        >
+          <Link2 size={15} /> Load URL
         </button>
       </form>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <label className={`btn-ghost text-xs cursor-pointer ${canControl ? '' : 'pointer-events-none opacity-40'}`}>
-          <Upload size={14} /> Open local file in web player
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-[#343044]/15 bg-[#FFF4E8] px-3.5 py-1.5 text-xs font-bold text-[#343044] transition hover:border-[#343044]/30 hover:bg-[#F4D98D]/35 ${canControl ? '' : 'pointer-events-none opacity-40'}`}>
+          <Upload size={14} aria-hidden="true" />
+          <span>Open local file in player</span>
           <input
             type="file"
             accept="video/*"
@@ -62,20 +67,14 @@ export function SourceForm({ canControl, onLoad, onLocal }: { canControl: boolea
             onChange={(e) => { const f = e.target.files?.[0]; if (f) onLocal(f); e.target.value = ''; }}
           />
         </label>
+
+        <span className="text-[11px] text-[#56506B]">
+          Alternative to host screen sharing (MP4 / HLS / local video)
+        </span>
       </div>
 
-      <div className="rounded-xl bg-white/5 border border-white/10 p-2.5 text-xs text-paper/60 space-y-1">
-        <p className="font-semibold text-paper/80 flex items-center gap-1.5">
-          <Sparkles size={12} className="text-lantern-400" />
-          Primary watch experience:
-        </p>
-        <p>
-          Screen sharing is the recommended way to watch together. The host simply plays any video file or stream on their computer and clicks <strong>Share Screen</strong> — guests watch along instantly without uploading anything!
-        </p>
-      </div>
-
-      {err && <p role="alert" className="text-sm text-sakura-300">{err}</p>}
-      {!canControl && <p className="text-xs text-lantern-300">Host-only control is on. Ask the host to load a video.</p>}
+      {err && <p role="alert" className="text-xs font-semibold text-[#9F3A38]">{err}</p>}
+      {!canControl && <p className="text-xs font-medium text-[#946200]">Host-only control is on. Ask the host to load a video.</p>}
     </div>
   );
 }

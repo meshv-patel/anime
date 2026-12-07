@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { Bookmark, Check, ChevronsRight, Clapperboard, Copy, Crown, ListVideo, MessagesSquare, Settings, Wifi, WifiOff, Columns2, Rows2, Dices, Activity, MonitorUp, MonitorOff, Scroll, UserPlus } from 'lucide-react';
+import { Bookmark, Check, ChevronDown, ChevronsRight, Clapperboard, Copy, Crown, Film, ListVideo, MessagesSquare, Settings, Wifi, WifiOff, Columns2, Rows2, Dices, Activity, MonitorUp, MonitorOff, Scroll, UserPlus } from 'lucide-react';
 import { Chat } from '../components/Chat';
 import { DiagnosticsOverlay } from '../components/DiagnosticsOverlay';
 import { EmaPanel } from '../components/EmaPanel';
@@ -47,7 +47,16 @@ export default function RoomPage() {
 
 function Fail({ msg }: { msg: string }) {
   return (
-    <div className="grid min-h-screen place-items-center p-6"><div className="panel max-w-md p-8 text-center"><p className="text-4xl">🍂</p><h1 className="mt-3 font-display text-2xl font-bold">Can't open this room</h1><p className="mt-2 text-sm text-paper/70" role="alert">{msg}</p><Link to="/start" className="btn-lantern mt-6">Create or join another room</Link></div></div>
+    <div className="room-cozy grid min-h-screen place-items-center bg-[#FFF4E8] p-6 text-[#343044]">
+      <div className="panel max-w-md p-8 text-center">
+        <p className="text-4xl">🍂</p>
+        <h1 className="mt-3 font-display text-2xl font-extrabold text-[#343044]">Can&apos;t open this room</h1>
+        <p className="mt-2 text-sm text-[#56506B]" role="alert">{msg}</p>
+        <Link to="/start" className="mt-6 inline-flex min-h-[44px] items-center justify-center rounded-full bg-[#343044] px-6 py-2.5 text-sm font-extrabold text-[#FFF4E8] shadow transition hover:bg-[#46415c]">
+          Create or join another room
+        </Link>
+      </div>
+    </div>
   );
 }
 
@@ -69,6 +78,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const [showWelcomeInvite, setShowWelcomeInvite] = useState(justCreatedOnEntry);
   const [screenErr, setScreenErr] = useState('');
   const [voiceAudioBlocked, setVoiceAudioBlocked] = useState(false);
+  const [sourceOpen, setSourceOpen] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const retryVoiceAudioRef = useRef<() => void>(() => {});
   const tablistRef = useRef<HTMLDivElement>(null);
@@ -115,7 +125,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const sharerName = peers.find((p) => p.clientId === (screenState.sharerId ?? remoteSharerId))?.nickname ?? 'Someone';
   const isScreenSharing = media?.isLocal('screen') ?? false;
   const screenActive = isScreenSharing || Boolean(remoteSharerId) || Boolean(screenStream);
-  const shareControl = resolveScreenShareControl(S.isHost, isScreenSharing);
+  const shareControl = resolveScreenShareControl(S.canShareScreen, isScreenSharing);
 
   // Sync viewMode with screen-share start/end transitions (including browser stop / host disconnect)
   useEffect(() => {
@@ -130,7 +140,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   }, [screenActive, viewMode]);
 
   const handleStartScreen = async () => {
-    if (!S.isHost) return;
+    if (!S.canShareScreen) return;
     setScreenErr('');
     try {
       await media?.start('screen');
@@ -258,11 +268,11 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   if (S.phase === 'error') return <Fail msg={formatUserFriendlyError(S.error, 'Could not join this room. Check your connection and try again.')} />;
   if (S.phase === 'loading' || !session || !S.room) {
     return (
-      <div className="grid min-h-screen place-items-center p-6">
-        <div className="text-center space-y-3" role="status" aria-live="polite" aria-label="Joining room">
-          <span className="mx-auto block h-10 w-10 animate-spin rounded-full border-4 border-white/20 border-t-lantern-400" aria-hidden="true" />
-          <p className="font-display text-lg font-bold text-paper">Joining watch room…</p>
-          <p className="text-xs text-paper/70">Connecting to your friends and preparing the room</p>
+      <div className="room-cozy grid min-h-screen place-items-center bg-[#FFF4E8] p-6 text-[#343044]">
+        <div className="panel max-w-sm px-8 py-7 text-center space-y-3" role="status" aria-live="polite" aria-label="Joining room">
+          <span className="mx-auto block h-10 w-10 animate-spin rounded-full border-4 border-[#343044]/15 border-t-[#343044] motion-reduce:animate-none" aria-hidden="true" />
+          <p className="font-display text-lg font-extrabold text-[#343044]">Joining watch room…</p>
+          <p className="text-xs text-[#56506B]">Connecting to your friends and preparing the room</p>
         </div>
       </div>
     );
@@ -282,7 +292,8 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const sideVisible = panelOpen || theater;
 
   return (
-    <div className={`mx-auto ${isFs ? 'p-0 m-0 max-w-none' : 'relative max-w-[1500px] px-3 pb-10 pt-3 sm:px-5'}`}>
+    <div className={`room-cozy min-h-screen bg-[#FFF4E8] text-[#343044] ${isFs ? 'p-0 m-0 max-w-none' : 'relative overflow-x-hidden'}`}>
+      <div className={isFs ? '' : 'mx-auto max-w-[1500px] px-3 pb-10 pt-3 sm:px-5'}>
       <SeasonalAtmosphere paused={isScreenSharing} />
       {/* Persistent voice-chat audio receivers mounted outside fullscreen-hidden layout */}
       <RemoteAudioReceivers
@@ -291,64 +302,174 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
         onBlockedStateChange={handleVoiceAudioStateChange}
       />
       {!isFs && (
-        <header className="relative z-10 mb-3 flex flex-wrap items-center gap-3">
-          <Link to="/" className="font-display text-lg font-extrabold">🌸 Anime Together</Link>
-          <ModeBadge />
-          <span role="status" className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${connected ? 'bg-emerald-400/15 text-emerald-300' : 'bg-sakura-500/25 text-sakura-200'}`}>{connected ? <Wifi size={13} /> : <WifiOff size={13} />}{connected ? 'Connected' : S.status === 'connecting' ? 'Connecting…' : S.status === 'reconnecting' ? 'Reconnecting…' : 'Offline'}</span>
-          {shareControl.visible && (
-            <button
-              className={`btn ${shareControl.action === 'stop' ? 'bg-sakura-500 text-white hover:bg-sakura-600' : 'btn-lantern'} flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold shadow-md`}
-              onClick={() => void (shareControl.action === 'stop' ? handleStopScreen() : handleStartScreen())}
-              title={shareControl.action === 'stop' ? 'Stop screen sharing' : 'Start sharing screen & audio'}
-            >
-              {shareControl.action === 'stop' ? <MonitorOff size={14} /> : <MonitorUp size={14} />}
-              <span>{shareControl.action === 'stop' ? 'Stop Sharing' : 'Share Screen'}</span>
-            </button>
-          )}
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            <div className="flex -space-x-2">{peers.map((p) => <Avatar key={p.clientId} value={p.avatar} size={32} title={p.nickname + (p.userId === S.room!.hostId ? ' (host)' : '')} />)}</div>
-            <button
-              type="button"
-              onClick={() => openInviteModal(false)}
-              data-header-invite-btn="true"
-              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold transition active:scale-95 ${
-                shareControl.visible
-                  ? 'border border-lantern-400/55 bg-lantern-400/15 text-lantern-200 hover:bg-lantern-400 hover:text-ink-950'
-                  : 'btn-lantern shadow-md'
+        <header className="relative z-10 mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-3xl border border-[#343044]/12 bg-[#FFFAF4] px-3.5 py-2.5 shadow-[0_14px_34px_-22px_rgba(52,48,68,0.28)] sm:px-4">
+          {/* Group 1: Room identity & connection status */}
+          <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-2.5">
+            <Link to="/" className="inline-flex items-center gap-2 font-display text-base font-extrabold tracking-tight text-[#343044] transition hover:opacity-80 sm:text-lg">
+              <span aria-hidden="true" className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-[#F6C6B8]/55 text-xs">
+                🌸
+              </span>
+              <span>Anime Together</span>
+            </Link>
+            <span className="inline-flex rounded-full bg-[#343044] p-0.5">
+              <ModeBadge />
+            </span>
+            <span
+              role="status"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-bold ${
+                connected
+                  ? 'border-[#343044]/10 bg-[#C9DCD2]/55 text-[#1F4B38]'
+                  : 'border-[#F6C6B8] bg-[#F6C6B8]/40 text-[#9F3A38]'
               }`}
-              aria-label="Invite friends to room"
-              title="Invite friends (Link, Share & QR)"
             >
-              <UserPlus size={15} aria-hidden="true" />
-              <span>Invite Friends</span>
-            </button>
-            <Furin />
-            <button className={`icon-btn ${diagOpen ? 'bg-lantern-400 text-ink-950' : ''}`} onClick={() => setDiagOpen(!diagOpen)} aria-label="Toggle diagnostics" title="Toggle diagnostics (Ctrl+Shift+D)"><Activity size={16} /></button>
-            <button
-              className={`icon-btn relative ${inviteStatus === 'copied' ? 'bg-emerald-500/25 text-emerald-300' : inviteStatus === 'failed' ? 'bg-sakura-500/25 text-sakura-200' : ''}`}
-              onClick={() => void handleCopyInvite()}
-              aria-label={inviteStatus === 'copied' ? 'Invitation link copied' : inviteStatus === 'failed' ? 'Could not copy link automatically. Invitation dialog opened for manual copy.' : 'Quick copy invitation link'}
-              title={inviteStatus === 'copied' ? 'Copied!' : inviteStatus === 'failed' ? 'Copy blocked — manual link opened' : 'Quick copy invitation link'}
-            >
-              {inviteStatus === 'copied' ? <Check size={16} /> : <Copy size={16} />}
-            </button>
+              {connected ? <Wifi size={12} aria-hidden="true" /> : <WifiOff size={12} aria-hidden="true" />}
+              <span>{connected ? 'Connected' : S.status === 'connecting' ? 'Connecting…' : S.status === 'reconnecting' ? 'Reconnecting…' : 'Offline'}</span>
+            </span>
+          </div>
+
+          {/* Group 2 + 3: Primary watch-party actions, presence & secondary utilities */}
+          <div className="flex flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
+            {/* Primary Actions */}
+            <div className="flex flex-wrap items-center gap-2">
+              {(shareControl.visible || S.isRoomOwner) && (
+                <button
+                  type="button"
+                  data-header-share-btn="true"
+                  disabled={!shareControl.visible}
+                  className={`btn min-h-[40px] px-4 py-1.5 text-xs font-extrabold shadow-sm ${
+                    shareControl.action === 'stop'
+                      ? 'border border-[#343044]/15 bg-[#F6C6B8] text-[#343044] hover:bg-[#f2b3a1]'
+                      : shareControl.visible
+                        ? 'bg-[#343044] text-[#FFF4E8] shadow-[0_10px_24px_-12px_rgba(52,48,68,0.55)] hover:bg-[#46415c]'
+                        : 'bg-[#343044]/40 text-[#FFF4E8] cursor-not-allowed'
+                  }`}
+                  onClick={() => void (shareControl.action === 'stop' ? handleStopScreen() : handleStartScreen())}
+                  title={
+                    shareControl.action === 'stop'
+                      ? 'Stop screen sharing'
+                      : !shareControl.visible
+                        ? S.hostKeyError || S.hostAuthPending
+                          ? 'Screen sharing unlocks once host verification completes'
+                          : S.status !== 'connected' || !S.presenceSynced
+                            ? 'Screen sharing unlocks once room connection and host presence finish syncing'
+                            : 'Another active host tab currently owns screen sharing'
+                        : 'Start sharing screen & audio'
+                  }
+                >
+                  {shareControl.action === 'stop' ? (
+                    <MonitorOff size={14} aria-hidden="true" />
+                  ) : (
+                    <span className="grid h-5 w-5 place-items-center rounded-full bg-[#F4D98D] text-[#343044]">
+                      <MonitorUp size={12} aria-hidden="true" />
+                    </span>
+                  )}
+                  <span>{shareControl.action === 'stop' ? 'Stop Sharing' : 'Share Screen & Audio'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => openInviteModal(false)}
+                data-header-invite-btn="true"
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold transition active:scale-95 ${
+                  shareControl.visible || S.isRoomOwner
+                    ? 'border border-[#343044]/15 bg-[#FFF4E8] text-[#343044] hover:border-[#343044]/30 hover:bg-[#F4D98D]/35'
+                    : 'bg-[#343044] text-[#FFF4E8] shadow-[0_10px_24px_-12px_rgba(52,48,68,0.55)] hover:bg-[#46415c]'
+                }`}
+                aria-label="Invite friends to room"
+                title="Invite friends (Link, Share & QR)"
+              >
+                <UserPlus size={14} aria-hidden="true" />
+                <span>Invite Friends</span>
+              </button>
+            </div>
+
+            <div className="flex -space-x-2 pl-0.5">
+              {peers.map((p) => (
+                <Avatar key={p.clientId} value={p.avatar} size={30} title={p.nickname + (p.userId === S.room!.hostId ? ' (host)' : '')} />
+              ))}
+            </div>
+
+            {/* Secondary Utilities Cluster */}
+            <div className="inline-flex items-center gap-1 rounded-full border border-[#343044]/12 bg-[#FFF4E8] p-1">
+              <Furin />
+              <button
+                type="button"
+                className={`icon-btn !h-9 !w-9 ${
+                  inviteStatus === 'copied'
+                    ? 'bg-[#C9DCD2]/70 text-[#1F4B38]'
+                    : inviteStatus === 'failed'
+                    ? 'bg-[#F6C6B8]/70 text-[#9F3A38]'
+                    : 'bg-transparent text-[#343044] hover:bg-[#343044]/10'
+                }`}
+                onClick={() => void handleCopyInvite()}
+                aria-label={inviteStatus === 'copied' ? 'Invitation link copied' : inviteStatus === 'failed' ? 'Could not copy link automatically. Invitation dialog opened for manual copy.' : 'Quick copy invitation link'}
+                title={inviteStatus === 'copied' ? 'Copied!' : inviteStatus === 'failed' ? 'Copy blocked — manual link opened' : 'Quick copy invitation link'}
+              >
+                {inviteStatus === 'copied' ? <Check size={15} /> : <Copy size={15} />}
+              </button>
+              <button
+                type="button"
+                className={`icon-btn !h-9 !w-9 ${theater ? 'bg-[#343044] text-[#FFF4E8] hover:bg-[#46415c]' : 'bg-transparent text-[#343044] hover:bg-[#343044]/10'}`}
+                aria-pressed={theater}
+                onClick={() => setTheater(!theater)}
+                aria-label="Theater mode"
+                title="Theater mode"
+              >
+                {theater ? <Rows2 size={15} /> : <Clapperboard size={15} />}
+              </button>
+              <button
+                type="button"
+                className="icon-btn relative !h-9 !w-9 bg-transparent text-[#343044] hover:bg-[#343044]/10"
+                aria-pressed={panelOpen}
+                onClick={() => setPanelOpen(!panelOpen)}
+                aria-label={panelOpen ? 'Collapse side panel' : 'Expand side panel'}
+                title="Toggle side panel"
+              >
+                {panelOpen ? <ChevronsRight size={15} /> : <Columns2 size={15} />}
+                {!panelOpen && chat.unread > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-[#343044] px-1 text-[10px] font-extrabold text-[#F4D98D]">
+                    {chat.unread}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`icon-btn !h-9 !w-9 ${diagOpen ? 'bg-[#343044] text-[#FFF4E8] hover:bg-[#46415c]' : 'bg-transparent text-[#56506B] hover:bg-[#343044]/10 hover:text-[#343044]'}`}
+                onClick={() => setDiagOpen(!diagOpen)}
+                aria-label="Toggle diagnostics"
+                title="Toggle diagnostics (Ctrl+Shift+D)"
+              >
+                <Activity size={15} />
+              </button>
+            </div>
+
             {inviteStatus !== 'idle' && (
-              <span role="status" aria-live="polite" className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${inviteStatus === 'copied' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sakura-500/20 text-sakura-200'}`}>
+              <span role="status" aria-live="polite" className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${inviteStatus === 'copied' ? 'bg-[#C9DCD2]/55 text-[#1F4B38]' : 'bg-[#F6C6B8]/55 text-[#9F3A38]'}`}>
                 {inviteStatus === 'copied' ? 'Link copied' : 'Select link to copy'}
               </span>
             )}
-            <button className={`icon-btn ${theater ? 'bg-lantern-400 text-ink-950' : ''}`} aria-pressed={theater} onClick={() => setTheater(!theater)} aria-label="Theater mode" title="Theater mode">{theater ? <Rows2 size={16} /> : <Clapperboard size={16} />}</button>
-            <button className="icon-btn relative" aria-pressed={panelOpen} onClick={() => setPanelOpen(!panelOpen)} aria-label={panelOpen ? 'Collapse side panel' : 'Expand side panel'} title="Toggle side panel">{panelOpen ? <ChevronsRight size={16} /> : <Columns2 size={16} />}
-              {!panelOpen && chat.unread > 0 && <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-lantern-400 px-1 text-[10px] font-extrabold text-ink-950">{chat.unread}</span>}</button>
           </div>
         </header>
       )}
 
-      {!isFs && !connected && <p role="alert" className="relative z-10 mb-3 rounded-2xl bg-sakura-500/20 px-4 py-2 text-sm">{S.status === 'offline' ? 'Realtime is unavailable, so nothing you do will reach other people.' : 'Realtime connection interrupted. Reconnecting; playback, chat and reactions may not reach others until it returns.'}</p>}
+      {!isFs && !connected && (
+        <p role="alert" className="relative z-10 mb-3 rounded-2xl border border-[#F6C6B8] bg-[#F6C6B8]/35 px-4 py-2 text-sm font-medium text-[#343044]">
+          {S.status === 'offline' ? 'Realtime is unavailable, so nothing you do will reach other people.' : 'Realtime connection interrupted. Reconnecting; playback, chat and reactions may not reach others until it returns.'}
+        </p>
+      )}
+      {!isFs && S.hostAuthPending && S.hostKeyError && (
+        <div role="alert" className="relative z-10 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#F4D98D] bg-[#F4D98D]/35 px-4 py-2 text-sm text-[#343044]">
+          <span>Host verification paused: {S.hostKeyError}</span>
+          <button type="button" onClick={S.retryHostAuthority} className="rounded-full bg-[#343044] px-3 py-1 text-xs font-bold text-[#FFF4E8] hover:bg-[#46415c]">
+            Retry Verification
+          </button>
+        </div>
+      )}
       {!isFs && screenErr && (
-        <div role="alert" className="relative z-10 mb-3 flex items-center justify-between gap-3 rounded-2xl bg-sakura-500/20 px-4 py-2 text-sm text-sakura-200">
+        <div role="alert" className="relative z-10 mb-3 flex items-center justify-between gap-3 rounded-2xl border border-[#F6C6B8] bg-[#F6C6B8]/35 px-4 py-2 text-sm font-medium text-[#343044]">
           <span>{screenErr}</span>
-          <button type="button" onClick={() => setScreenErr('')} className="text-xs font-bold text-paper/80 hover:text-paper" aria-label="Dismiss screen share error">Dismiss</button>
+          <button type="button" onClick={() => setScreenErr('')} className="text-xs font-bold text-[#343044] underline" aria-label="Dismiss screen share error">Dismiss</button>
         </div>
       )}
       {!isFs && showWelcomeInvite && (
@@ -380,6 +501,13 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
             screenOwner={media!.local.screen ? 'me' : remoteSharerId}
             sharerName={sharerName}
             isHost={S.isHost}
+            canShareScreen={S.canShareScreen}
+            isRoomOwner={S.isRoomOwner}
+            hostAuthPending={S.hostAuthPending}
+            hostKeyError={S.hostKeyError}
+            connStatus={S.status}
+            presenceSynced={S.presenceSynced}
+            onRetryHostAuthority={S.retryHostAuthority}
             hostName={host?.nickname ?? 'The host'}
             screenStatus={screenState.state}
             hasScreenAudio={screenState.hasAudio}
@@ -402,17 +530,17 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
           />
 
           {!isFs && (
-            <section className="panel flex flex-wrap items-center gap-4 p-4">
+            <section className="panel flex flex-wrap items-center gap-3 p-3.5 sm:gap-4 sm:px-4 sm:py-3">
               <div className="min-w-0 flex-1">
-                <p className="truncate font-display text-xl font-bold">
+                <p className="truncate font-display text-lg font-extrabold text-[#343044] sm:text-xl">
                   {isScreenSharing
-                    ? '📺 Sharing your screen & audio'
+                    ? 'Sharing your screen & audio'
                     : remoteSharerId
-                    ? `📺 Watching ${sharerName}'s screen share`
+                    ? `Watching ${sharerName}'s screen share`
                     : S.source?.title ?? 'Ready for screen sharing'}
                 </p>
-                <p className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-paper/60">
-                  <span className="flex items-center gap-1"><Crown size={12} className="text-lantern-400" />Host: {host?.nickname ?? 'away'}{S.isHost && ' (you)'}</span>
+                <p className="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-[#56506B]">
+                  <span className="flex items-center gap-1 font-semibold text-[#343044]"><Crown size={12} className="text-[#946200]" />Host: {host?.nickname ?? (S.isRoomOwner ? profile.nickname : 'away')}{S.isRoomOwner && ' (you)'}</span>
                   <span>{S.hostOnly ? 'Host controls playback' : 'Everyone can control playback'}</span>
                 </p>
               </div>
@@ -420,22 +548,49 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
             </section>
           )}
 
-          <div className={`grid gap-4 xl:grid-cols-2 ${isFs ? 'hidden' : ''}`} aria-hidden={isFs || undefined}>
-            <section className="panel p-4">
-              <h2 className="mb-3 font-bold flex items-center justify-between">
-                <span>Watch party audio &amp; video</span>
-                <span className="text-xs font-normal text-paper/50">Primary Experience</span>
-              </h2>
-              <MediaDock media={session.media} peers={peers} myId={session.transport.clientId} isHost={S.isHost} />
-            </section>
-            <section className="panel p-4">
-              <h2 className="mb-3 font-bold flex items-center justify-between">
-                <span>Alternative: Direct video link</span>
-                <span className="text-xs font-normal text-paper/50">MP4 / HLS Stream</span>
-              </h2>
+          {/* Consolidated Compact Media & Direct Video Deck (kept mounted cleanly during fullscreen) */}
+          <section className={`panel p-3.5 sm:p-4 ${isFs ? 'hidden' : ''}`} aria-hidden={isFs || undefined}>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="font-display text-sm font-extrabold text-[#343044]">Voice, Camera &amp; Video Deck</h2>
+                {S.source && (
+                  <span className="rounded-full bg-[#D9D0F0]/60 px-2.5 py-0.5 text-[11px] font-bold text-[#343044]">
+                    Source loaded
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                aria-expanded={sourceOpen}
+                aria-controls="room-source-drawer"
+                onClick={() => setSourceOpen((v) => !v)}
+                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold transition ${
+                  sourceOpen
+                    ? 'border-[#343044] bg-[#343044] text-[#FFF4E8]'
+                    : 'border-[#343044]/15 bg-[#FFF4E8] text-[#343044] hover:border-[#343044]/30 hover:bg-[#D9D0F0]/35'
+                }`}
+              >
+                <Film size={13} aria-hidden="true" />
+                <span>Load Video URL / File</span>
+                <ChevronDown
+                  size={13}
+                  className={`transition-transform duration-200 ${sourceOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+
+            <MediaDock media={session.media} peers={peers} myId={session.transport.clientId} isHost={S.canShareScreen} />
+
+            <div
+              id="room-source-drawer"
+              className={sourceOpen ? 'mt-3.5 border-t border-[#343044]/10 pt-3.5' : 'hidden'}
+              aria-hidden={!sourceOpen || undefined}
+            >
               <SourceForm canControl={S.canControl} onLoad={loadSource} onLocal={loadLocalAsSource} />
-            </section>
-          </div>
+            </div>
+          </section>
         </main>
 
         {sideVisible && !isFs && (
@@ -445,7 +600,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
               role="tablist"
               aria-label="Room navigation"
               onKeyDown={handleTabKeyDown}
-              className="flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-white/10 p-2 scroll-smooth scrollbar-thin [overflow-scrolling:touch]"
+              className="flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-[#343044]/10 bg-[#FFF4E8] p-2 scroll-smooth scrollbar-thin [overflow-scrolling:touch]"
             >
               {tabs.map(([id, label, icon, badge]) => (
                 <button
@@ -457,14 +612,16 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
                   aria-controls={`room-tabpanel-${id}`}
                   tabIndex={tab === id ? 0 : -1}
                   onClick={() => setTab(id)}
-                  className={`relative flex flex-shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap transition focus-visible:outline-2 focus-visible:outline-lantern-400 ${
-                    tab === id ? 'bg-white/15 text-paper shadow-sm' : 'text-paper/60 hover:bg-white/5 hover:text-paper'
+                  className={`relative flex flex-shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap transition focus-visible:outline-2 focus-visible:outline-[#343044] ${
+                    tab === id
+                      ? 'bg-[#343044] text-[#FFF4E8] shadow-sm'
+                      : 'text-[#56506B] hover:bg-[#343044]/8 hover:text-[#343044]'
                   }`}
                 >
                   {icon}
                   <span>{label}</span>
                   {!!badge && tab !== id && (
-                    <span className="grid h-4 min-w-4 place-items-center rounded-full bg-lantern-400 px-1 text-[10px] font-extrabold text-ink-950">
+                    <span className="grid h-4 min-w-4 place-items-center rounded-full bg-[#F4D98D] px-1 text-[10px] font-extrabold text-[#343044]">
                       {badge}
                     </span>
                   )}
@@ -529,6 +686,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
         onClose={() => setDiagOpen(false)}
         getDiagnostics={handleGetDiagnostics}
       />
+      </div>
     </div>
   );
 }

@@ -76,10 +76,10 @@ export function Furin({ className = '' }: FurinProps) {
         onClick={handleClick}
         onContextMenu={handleContextMenu}
         onKeyDown={handleKeyDown}
-        className={`group relative flex h-10 w-10 items-center justify-center rounded-full transition-all duration-300 ${
+        className={`group relative flex h-10 w-10 items-center justify-center rounded-full border transition-all duration-300 ${
           ringing
-            ? 'bg-sakura-500/20 ring-1 ring-sakura-400/40 shadow-[0_0_15px_rgba(244,166,192,0.3)]'
-            : 'bg-white/10 hover:bg-white/15 hover:ring-1 hover:ring-lantern-400/30'
+            ? 'border-[#F6C6B8] bg-[#F6C6B8]/40 shadow-[0_0_14px_rgba(246,198,184,0.45)]'
+            : 'border-[#343044]/12 bg-[#FFFAF4] hover:border-[#F4D98D] hover:bg-[#F4D98D]/25'
         } active:scale-95`}
         title={muted ? 'Wind Chime (Fūrin) — Muted (click to unmute and ring)' : 'Wind Chime (Fūrin) — Click to ring (right-click to mute)'}
         aria-label={muted ? 'Ring wind chime (currently muted)' : 'Ring the Japanese wind chime'}
@@ -170,10 +170,10 @@ export function Furin({ className = '' }: FurinProps) {
         {/* Small Mute Indicator Badge */}
         {muted && (
           <span
-            className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-ink-950/90 text-paper/70 ring-1 ring-white/20"
+            className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#343044] text-[#FFF4E8] ring-1 ring-[#FFFAF4]"
             title="Wind chime sound muted"
           >
-            <VolumeX size={10} className="text-sakura-300" />
+            <VolumeX size={10} className="text-[#F6C6B8]" />
           </span>
         )}
       </button>
@@ -182,13 +182,13 @@ export function Furin({ className = '' }: FurinProps) {
       {tooltipVisible && (
         <div
           role="tooltip"
-          className="pointer-events-none absolute left-1/2 top-full z-50 mt-2 -translate-x-1/2 whitespace-nowrap rounded-2xl border border-white/10 bg-ink-900/95 px-3 py-1.5 text-center shadow-xl backdrop-blur-md"
+          className="pointer-events-none absolute left-1/2 top-full z-50 mt-2 -translate-x-1/2 whitespace-nowrap rounded-2xl border border-[#343044]/15 bg-[#FFFAF4] px-3 py-1.5 text-center shadow-xl"
         >
-          <div className="flex items-center gap-1.5 text-xs font-bold text-paper">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-[#343044]">
             <span>🎐 Wind Chime (Fūrin)</span>
-            {muted && <span className="rounded bg-sakura-500/20 px-1.5 py-0.2 text-[10px] text-sakura-300">Muted</span>}
+            {muted && <span className="rounded bg-[#F6C6B8]/45 px-1.5 py-0.2 text-[10px] text-[#9F3A38]">Muted</span>}
           </div>
-          <p className="mt-0.5 text-[10px] text-paper/60">
+          <p className="mt-0.5 text-[10px] text-[#56506B]">
             {muted ? 'Click to ring & unmute' : 'Click to ring · Right-click to mute'}
           </p>
         </div>
