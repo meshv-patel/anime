@@ -27,7 +27,7 @@ export default function Lobby() {
 
   const create = async () => {
     setBusy(true); setErr('');
-    try { const p = profile(); const r = await createRoom(p.nickname); nav(`/room/${r.id}`); }
+    try { const p = profile(); const r = await createRoom(p.nickname); nav(`/room/${r.id}`, { state: { justCreated: true } }); }
     catch (e) { setErr(formatUserFriendlyError(e, 'Could not create the room. Please try again.')); setBusy(false); }
   };
   const join = () => {

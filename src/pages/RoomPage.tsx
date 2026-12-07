@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
-import { Bookmark, Check, ChevronsRight, Clapperboard, Copy, Crown, ListVideo, MessagesSquare, Settings, Wifi, WifiOff, Columns2, Rows2, Dices, Activity, MonitorUp, MonitorOff, Scroll } from 'lucide-react';
+import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Bookmark, Check, ChevronsRight, Clapperboard, Copy, Crown, ListVideo, MessagesSquare, Settings, Wifi, WifiOff, Columns2, Rows2, Dices, Activity, MonitorUp, MonitorOff, Scroll, UserPlus } from 'lucide-react';
 import { Chat } from '../components/Chat';
 import { DiagnosticsOverlay } from '../components/DiagnosticsOverlay';
 import { EmaPanel } from '../components/EmaPanel';
 import { GamesPanel } from '../components/GamesPanel';
+import { InviteShareModal, PostCreateInviteBanner } from '../components/InviteShareModal';
 import { MediaDock, RemoteAudioReceivers } from '../components/MediaDock';
 import { ModeBadge } from '../components/ModeBadge';
 import { MomentsPanel, RoomPanel, WatchlistPanel } from '../components/Panels';
@@ -21,6 +22,7 @@ import { useRoomSession } from '../hooks/useRoomSession';
 import { useRoomStore } from '../hooks/useRoomStore';
 import { liveConfigured } from '../lib/env';
 import { isValidRoomId } from '../lib/ids';
+import { buildInviteUrl, copyTextWithFallback } from '../lib/invite';
 import {
   formatUserFriendlyError,
   getNextTabForKey,
@@ -51,6 +53,8 @@ function Fail({ msg }: { msg: string }) {
 
 function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const nav = useNavigate();
+  const location = useLocation();
+  const justCreatedOnEntry = Boolean((location.state as { justCreated?: boolean } | null)?.justCreated);
   const [prefs, setPrefsState] = useState<Prefs>(loadPrefs);
   const [tab, setTab] = useState<Tab>('chat');
   const [panelOpen, setPanelOpen] = useState(true);
@@ -60,6 +64,9 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   const [countdown, setCountdown] = useState<number | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
   const [inviteStatus, setInviteStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [inviteOpenedBlocked, setInviteOpenedBlocked] = useState(false);
+  const [showWelcomeInvite, setShowWelcomeInvite] = useState(justCreatedOnEntry);
   const [screenErr, setScreenErr] = useState('');
   const [voiceAudioBlocked, setVoiceAudioBlocked] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -141,22 +148,45 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
     setViewMode('video');
   };
 
+  const openInviteModal = useCallback((blockedFallback = false) => {
+    setInviteOpenedBlocked(blockedFallback);
+    setInviteModalOpen(true);
+  }, []);
+
+  const closeInviteModal = useCallback(() => {
+    setInviteModalOpen(false);
+    setInviteOpenedBlocked(false);
+  }, []);
+
   const handleCopyInvite = async () => {
     if (inviteTimer.current) clearTimeout(inviteTimer.current);
-    const url = `${window.location.origin}/room/${roomId}`;
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(url);
-      setInviteStatus('copied');
-    } catch {
+    const url = buildInviteUrl(roomId);
+    const result = await copyTextWithFallback(url);
+    if (result === 'blocked') {
       setInviteStatus('failed');
+      openInviteModal(true);
+    } else {
+      setInviteStatus('copied');
     }
     inviteTimer.current = setTimeout(() => setInviteStatus('idle'), 2500);
   };
 
   useEffect(() => () => { if (inviteTimer.current) clearTimeout(inviteTimer.current); }, []);
+
+  // Clear post-creation history state once consumed so page reloads do not re-trigger the welcome prompt
+  useEffect(() => {
+    if ((location.state as { justCreated?: boolean } | null)?.justCreated) {
+      setShowWelcomeInvite(true);
+      nav(location.pathname, { replace: true, state: null });
+    }
+  }, [location.pathname, location.state, nav]);
+
+  // Dismiss welcome invite prompt automatically once another participant joins
+  useEffect(() => {
+    if (showWelcomeInvite && peers.length > 1) {
+      setShowWelcomeInvite(false);
+    }
+  }, [showWelcomeInvite, peers.length]);
 
   // A local-file source needs each viewer's own copy; forget ours when the source changes to something else.
   useEffect(() => {
@@ -239,7 +269,7 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
   }
 
   const connected = S.status === 'connected';
-  const inviteUrl = `${window.location.origin}/room/${roomId}`;
+  const inviteUrl = buildInviteUrl(roomId);
   const host = peers.find((p) => p.userId === S.room!.hostId);
   const tabs: Array<[Tab, string, JSX.Element, number?]> = [
     ['chat', 'Chat', <MessagesSquare size={16} />, chat.unread],
@@ -275,21 +305,36 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
               <span>{shareControl.action === 'stop' ? 'Stop Sharing' : 'Share Screen'}</span>
             </button>
           )}
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             <div className="flex -space-x-2">{peers.map((p) => <Avatar key={p.clientId} value={p.avatar} size={32} title={p.nickname + (p.userId === S.room!.hostId ? ' (host)' : '')} />)}</div>
+            <button
+              type="button"
+              onClick={() => openInviteModal(false)}
+              data-header-invite-btn="true"
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold transition active:scale-95 ${
+                shareControl.visible
+                  ? 'border border-lantern-400/55 bg-lantern-400/15 text-lantern-200 hover:bg-lantern-400 hover:text-ink-950'
+                  : 'btn-lantern shadow-md'
+              }`}
+              aria-label="Invite friends to room"
+              title="Invite friends (Link, Share & QR)"
+            >
+              <UserPlus size={15} aria-hidden="true" />
+              <span>Invite Friends</span>
+            </button>
             <Furin />
             <button className={`icon-btn ${diagOpen ? 'bg-lantern-400 text-ink-950' : ''}`} onClick={() => setDiagOpen(!diagOpen)} aria-label="Toggle diagnostics" title="Toggle diagnostics (Ctrl+Shift+D)"><Activity size={16} /></button>
             <button
               className={`icon-btn relative ${inviteStatus === 'copied' ? 'bg-emerald-500/25 text-emerald-300' : inviteStatus === 'failed' ? 'bg-sakura-500/25 text-sakura-200' : ''}`}
               onClick={() => void handleCopyInvite()}
-              aria-label={inviteStatus === 'copied' ? 'Invitation link copied' : inviteStatus === 'failed' ? 'Could not copy link automatically. Open Room tab to copy.' : 'Copy invitation link'}
-              title={inviteStatus === 'copied' ? 'Copied!' : inviteStatus === 'failed' ? 'Copy blocked — check Room tab' : 'Copy invitation link'}
+              aria-label={inviteStatus === 'copied' ? 'Invitation link copied' : inviteStatus === 'failed' ? 'Could not copy link automatically. Invitation dialog opened for manual copy.' : 'Quick copy invitation link'}
+              title={inviteStatus === 'copied' ? 'Copied!' : inviteStatus === 'failed' ? 'Copy blocked — manual link opened' : 'Quick copy invitation link'}
             >
               {inviteStatus === 'copied' ? <Check size={16} /> : <Copy size={16} />}
             </button>
             {inviteStatus !== 'idle' && (
               <span role="status" aria-live="polite" className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${inviteStatus === 'copied' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-sakura-500/20 text-sakura-200'}`}>
-                {inviteStatus === 'copied' ? 'Link copied' : 'Copy blocked · see Room tab'}
+                {inviteStatus === 'copied' ? 'Link copied' : 'Select link to copy'}
               </span>
             )}
             <button className={`icon-btn ${theater ? 'bg-lantern-400 text-ink-950' : ''}`} aria-pressed={theater} onClick={() => setTheater(!theater)} aria-label="Theater mode" title="Theater mode">{theater ? <Rows2 size={16} /> : <Clapperboard size={16} />}</button>
@@ -305,6 +350,16 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
           <span>{screenErr}</span>
           <button type="button" onClick={() => setScreenErr('')} className="text-xs font-bold text-paper/80 hover:text-paper" aria-label="Dismiss screen share error">Dismiss</button>
         </div>
+      )}
+      {!isFs && showWelcomeInvite && (
+        <PostCreateInviteBanner
+          roomId={roomId}
+          inviteUrl={inviteUrl}
+          demo={!liveConfigured}
+          onShowQr={() => openInviteModal(false)}
+          onCopyBlocked={() => openInviteModal(true)}
+          onDismiss={() => setShowWelcomeInvite(false)}
+        />
       )}
 
       <div className={`${isFs ? '' : 'relative z-10 '}grid gap-4 ${sideVisible && !theater && !isFs ? 'lg:grid-cols-[minmax(0,1fr)_380px]' : ''}`}>
@@ -342,6 +397,8 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
             onRetryVoiceAudio={handleRetryVoiceAudio}
             screenError={screenErr}
             onDismissScreenError={handleDismissScreenError}
+            onInvite={() => openInviteModal(false)}
+            peerCount={peers.length}
           />
 
           {!isFs && (
@@ -446,13 +503,26 @@ function RoomView({ roomId, profile }: { roomId: string; profile: Profile }) {
               )}
               {tab === 'ema' && <EmaPanel items={store.emaList} currentUserId={session.userId} authorNickname={profile.nickname} isDemo={!liveConfigured} error={store.emaError} onReload={store.reload} onAdd={store.addEma} onRemove={store.removeEma} />}
               {tab === 'games' && <GamesPanel session={session} roomId={roomId} userId={session.userId} nickname={profile.nickname} avatar={profile.avatar} isHost={S.isHost} peers={peers} />}
-              {tab === 'room' && <RoomPanel inviteUrl={inviteUrl} peers={peers} myClientId={session.transport.clientId} hostId={S.room.hostId} isHost={S.isHost} hostOnly={S.hostOnly} prefs={prefs}
+              {tab === 'room' && <RoomPanel inviteUrl={inviteUrl} roomId={roomId} peers={peers} myClientId={session.transport.clientId} hostId={S.room.hostId} isHost={S.isHost} hostOnly={S.hostOnly} prefs={prefs}
                 expiresAt={S.room.expiresAt} maxParticipants={S.room.maxParticipants} demo={!liveConfigured} onHostOnly={S.setHostOnly} onTransfer={(p) => S.transferHost(p)} onPrefs={setPrefs}
-                onCountdown={startCountdown} canCountdown={S.canControl && !!S.source} onLeave={() => nav('/')} />}
+                onCountdown={startCountdown} canCountdown={S.canControl && !!S.source} onOpenInvite={() => openInviteModal(false)} onLeave={() => nav('/')} />}
             </div>
           </aside>
         )}
       </div>
+
+      <InviteShareModal
+        open={inviteModalOpen}
+        roomId={roomId}
+        inviteUrl={inviteUrl}
+        expiresAt={S.room.expiresAt}
+        maxParticipants={S.room.maxParticipants}
+        demo={!liveConfigured}
+        isFullscreen={isFs}
+        suppressBackdropBlur={isScreenSharing}
+        initialFocusBlocked={inviteOpenedBlocked}
+        onClose={closeInviteModal}
+      />
 
       <DiagnosticsOverlay
         isOpen={diagOpen}

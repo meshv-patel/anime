@@ -10,6 +10,7 @@ import {
   Sparkles,
   Tv,
   Upload,
+  UserPlus,
   Volume2,
   VolumeX
 } from 'lucide-react';
@@ -138,6 +139,8 @@ interface Props {
   onRetryVoiceAudio?: () => void;
   screenError?: string;
   onDismissScreenError?: () => void;
+  onInvite?: () => void;
+  peerCount?: number;
 }
 
 interface HostPreviewSession {
@@ -214,7 +217,7 @@ export function Stage(p: Props) {
 
   const screenHeaderContent = (
     <>
-      <div className="pointer-events-auto flex flex-wrap items-center gap-2 pr-24 sm:pr-28">
+      <div className={`pointer-events-auto flex flex-wrap items-center gap-2 ${p.isFs && p.onInvite ? 'pr-44 sm:pr-48' : 'pr-24 sm:pr-28'}`}>
         <span className="flex items-center gap-1.5 rounded-full bg-sakura-500 px-3 py-1 text-xs font-extrabold text-white shadow-lg">
           <span className="h-2 w-2 animate-pulse rounded-full bg-white" />
           {p.screenOwner === 'me' ? 'You are sharing' : `LIVE • ${p.sharerName}'s Screen`}
@@ -356,9 +359,24 @@ export function Stage(p: Props) {
         )
       )}
 
-      {/* Top Right Controls: Accessible Fullscreen Button (Mobile & Desktop) */}
+      {/* Top Right Controls: Accessible Fullscreen + In-Fullscreen Invite (Mobile & Desktop) */}
       {(hasContent || p.isFs) && (
         <div className="absolute right-3 top-3 z-30 flex items-center gap-2 pt-[env(safe-area-inset-top,0px)] pr-[env(safe-area-inset-right,0px)]">
+          {p.isFs && p.onInvite && (
+            <button
+              type="button"
+              onClick={p.onInvite}
+              data-stage-invite-btn="true"
+              className={`flex min-h-[36px] items-center gap-1.5 rounded-full border border-lantern-400/45 px-3 py-1.5 text-xs font-bold text-lantern-200 shadow-lg transition hover:bg-lantern-400 hover:text-ink-950 active:scale-95 ${
+                isLocalScreenHost ? 'bg-ink-950/90' : 'bg-ink-950/80 backdrop-blur-md'
+              }`}
+              aria-label="Invite friends to room"
+              title="Invite friends (link & QR)"
+            >
+              <UserPlus size={14} aria-hidden="true" />
+              <span className="text-[11px] font-bold">Invite</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={p.onFs}
@@ -439,6 +457,17 @@ export function Stage(p: Props) {
                   <MonitorUp size={18} />
                   <span>Share Screen &amp; Audio</span>
                 </button>
+                {p.onInvite && (p.peerCount ?? 1) <= 1 && (
+                  <button
+                    type="button"
+                    onClick={p.onInvite}
+                    data-idle-invite-btn="true"
+                    className="btn-ghost flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold w-full sm:w-auto"
+                  >
+                    <UserPlus size={16} className="text-lantern-300" aria-hidden="true" />
+                    <span>Invite Friends</span>
+                  </button>
+                )}
               </div>
               <div className="rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-paper/70 text-left space-y-1">
                 <p className="font-bold text-paper/90 flex items-center gap-1.5">

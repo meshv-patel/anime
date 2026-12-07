@@ -28,13 +28,15 @@
     "test:remediation": "tsx scripts/security-remediation-test.ts",
     "test:diagnostics": "tsx scripts/diagnostics-test.ts",
     "test:ux": "tsx scripts/ux-remediation-test.ts",
-    "test": "npm run test:sync && npm run test:tabs && npm run test:bingo && npm run test:predictions && npm run test:security && npm run test:adversarial && npm run test:realtime && npm run test:screenshare && npm run test:preview && npm run test:furin && npm run test:season && npm run test:ema && npm run test:remediation && npm run test:diagnostics && npm run test:ux"
+    "test:invite": "tsx scripts/invite-share-test.ts",
+    "test": "npm run test:sync && npm run test:tabs && npm run test:bingo && npm run test:predictions && npm run test:security && npm run test:adversarial && npm run test:realtime && npm run test:screenshare && npm run test:preview && npm run test:furin && npm run test:season && npm run test:ema && npm run test:remediation && npm run test:diagnostics && npm run test:ux && npm run test:invite"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
     "framer-motion": "^11.3.0",
     "hls.js": "^1.5.13",
     "lucide-react": "^0.441.0",
+    "qrcode.react": "^4.2.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.26.0"

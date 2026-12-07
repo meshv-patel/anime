@@ -1,5 +1,12 @@
-import { Bookmark, Check, Copy, Crown, Plus, Timer, Trash2 } from 'lucide-react';
+import { Bookmark, Check, Copy, Crown, Hash, Plus, QrCode, Share2, Timer, Trash2 } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
+import {
+  canUseNativeShare,
+  copyTextWithFallback,
+  formatRoomCodeDisplay,
+  formatRoomExpiry,
+  triggerNativeShare
+} from '../lib/invite';
 import { formatUserFriendlyError } from '../lib/roomUi';
 import type { Moment, Peer, WatchItem } from '../lib/types';
 import type { Prefs } from '../lib/storage';
@@ -124,11 +131,12 @@ export function MomentsPanel({ items, error, canSeek, hasVideo, onSave, onSeek, 
 }
 
 interface RoomPanelProps {
-  inviteUrl: string; peers: Peer[]; myClientId: string; hostId: string; isHost: boolean; hostOnly: boolean; prefs: Prefs; expiresAt: number; maxParticipants: number; demo: boolean;
-  onHostOnly(v: boolean): void; onTransfer(p: Peer): Promise<void> | void; onPrefs(p: Prefs): void; onCountdown(): void; canCountdown: boolean; onLeave(): void;
+  inviteUrl: string; roomId?: string; peers: Peer[]; myClientId: string; hostId: string; isHost: boolean; hostOnly: boolean; prefs: Prefs; expiresAt: number; maxParticipants: number; demo: boolean;
+  onHostOnly(v: boolean): void; onTransfer(p: Peer): Promise<void> | void; onPrefs(p: Prefs): void; onCountdown(): void; canCountdown: boolean; onOpenInvite?: () => void; onLeave(): void;
 }
 export function RoomPanel(p: RoomPanelProps) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [codeCopyState, setCodeCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [confirmTransferId, setConfirmTransferId] = useState<string | null>(null);
   const [transferring, setTransferring] = useState(false);
   const [transferError, setTransferError] = useState('');
@@ -136,8 +144,15 @@ export function RoomPanel(p: RoomPanelProps) {
   const [seasonPref, setSeasonPref] = useState<SeasonPreference>(loadSeasonPreference);
   const [activeSeason, setActiveSeason] = useState<SeasonalTheme>(() => resolveActiveSeason(seasonPref));
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const codeTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const linkInputRef = useRef<HTMLInputElement>(null);
+  const codeInputRef = useRef<HTMLInputElement>(null);
+  const pendingCodeSelectRef = useRef(false);
 
-  useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current); }, []);
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    if (codeTimerRef.current) clearTimeout(codeTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (!p.isHost) setConfirmTransferId(null);
@@ -157,16 +172,74 @@ export function RoomPanel(p: RoomPanelProps) {
     saveSeasonPreference(next);
   };
 
+  const resolvedRoomId = (p.roomId ?? p.inviteUrl.split('/').pop()?.split('?')[0] ?? '').trim();
+  const expiry = formatRoomExpiry(p.expiresAt);
+  const nativeShareSupported = canUseNativeShare(
+    p.inviteUrl,
+    'Join my Anime Together room',
+    'Watch anime together with live screen share, voice, and chat.'
+  );
+
+  const selectReadonlyInput = (el: HTMLInputElement | null) => {
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+      el.select();
+      el.setSelectionRange(0, el.value.length);
+    } catch {
+      // Ignore selection error in non-DOM test environments
+    }
+  };
+
+  // Select conditionally mounted room-code fallback input only after React commits it to the DOM
+  useEffect(() => {
+    if (codeCopyState !== 'failed' || !pendingCodeSelectRef.current) return;
+    if (codeInputRef.current) {
+      pendingCodeSelectRef.current = false;
+      selectReadonlyInput(codeInputRef.current);
+    }
+  }, [codeCopyState]);
+
   const copy = async () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(p.inviteUrl);
-      setCopyState('copied');
-    } catch {
+    const result = await copyTextWithFallback(p.inviteUrl);
+    if (result === 'blocked') {
       setCopyState('failed');
+      selectReadonlyInput(linkInputRef.current);
+      return;
     }
+    setCopyState('copied');
     copyTimerRef.current = setTimeout(() => setCopyState('idle'), 2400);
+  };
+
+  const copyRoomCode = async () => {
+    if (!resolvedRoomId) return;
+    if (codeTimerRef.current) clearTimeout(codeTimerRef.current);
+    const result = await copyTextWithFallback(resolvedRoomId);
+    if (result === 'blocked') {
+      if (codeInputRef.current && codeCopyState === 'failed') {
+        selectReadonlyInput(codeInputRef.current);
+      } else {
+        pendingCodeSelectRef.current = true;
+        setCodeCopyState('failed');
+      }
+      return;
+    }
+    pendingCodeSelectRef.current = false;
+    setCodeCopyState('copied');
+    codeTimerRef.current = setTimeout(() => setCodeCopyState('idle'), 2400);
+  };
+
+  const shareFromPanel = () => {
+    void triggerNativeShare({
+      title: 'Join my Anime Together room',
+      text: 'Watch anime together with live screen share, voice, and chat.',
+      url: p.inviteUrl
+    }).then((res) => {
+      if (res === 'failed' || res === 'unsupported') {
+        p.onOpenInvite?.();
+      }
+    });
   };
 
   const handleConfirmTransfer = async (peer: Peer) => {
@@ -183,22 +256,118 @@ export function RoomPanel(p: RoomPanelProps) {
     }
   };
 
-  const hoursLeft = Math.max(0, Math.round((p.expiresAt - Date.now()) / 3_600_000));
   return (
     <div className="space-y-5 p-4 text-sm">
-      <section>
-        <h3 className="font-bold">Invitation link</h3>
-        <div className="mt-2 flex gap-2">
-          <input readOnly className="field py-2 text-xs" value={p.inviteUrl} aria-label="Invitation link" onFocus={(e) => e.target.select()} />
-          <button className="btn-lantern !px-4" onClick={() => void copy()}>
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-bold">Invite &amp; Room Link</h3>
+          {p.onOpenInvite && (
+            <button
+              type="button"
+              onClick={p.onOpenInvite}
+              data-roompanel-action="open-qr"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-lantern-400/35 bg-lantern-400/10 px-3 py-1 text-xs font-bold text-lantern-200 transition hover:bg-lantern-400/20"
+            >
+              <QrCode size={13} />
+              <span>QR &amp; Share</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex gap-2">
+          <input
+            ref={linkInputRef}
+            readOnly
+            className="field min-h-[44px] py-2 font-mono text-xs"
+            value={p.inviteUrl}
+            aria-label="Invitation link"
+            onFocus={(e) => selectReadonlyInput(e.currentTarget)}
+          />
+          <button
+            type="button"
+            className="btn-lantern min-h-[44px] shrink-0 !px-4"
+            onClick={() => void copy()}
+            data-roompanel-action="copy-link"
+          >
             {copyState === 'copied' ? <Check size={16} /> : <Copy size={16} />}
             <span>{copyState === 'copied' ? 'Copied' : 'Copy'}</span>
           </button>
         </div>
+
         {copyState === 'failed' && (
-          <p role="status" className="mt-1.5 text-xs text-sakura-300">Could not copy automatically. Select the link above and copy it manually.</p>
+          <p role="status" className="text-xs text-sakura-300">
+            Could not copy automatically. Select the highlighted link above to copy it manually.
+          </p>
         )}
-        <p className="mt-1 text-xs text-paper/50">Up to {p.maxParticipants} people · expires in about {hoursLeft}h{p.demo ? ' · demo links only work in this browser' : ''}</p>
+
+        {resolvedRoomId && (
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
+            <div className="min-w-0 flex-1">
+              <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-paper/55">
+                <Hash size={11} /> Room Code
+              </span>
+              {codeCopyState === 'failed' ? (
+                <input
+                  ref={codeInputRef}
+                  readOnly
+                  value={resolvedRoomId}
+                  onFocus={(e) => selectReadonlyInput(e.currentTarget)}
+                  aria-label="Room ID code"
+                  className="field mt-1 min-h-[36px] py-1 font-mono text-[11px]"
+                />
+              ) : (
+                <p data-roompanel-room-code="true" className="truncate font-mono text-xs font-semibold text-lantern-200" title={resolvedRoomId}>
+                  {formatRoomCodeDisplay(resolvedRoomId)}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => void copyRoomCode()}
+              data-roompanel-action="copy-code"
+              className="btn-ghost min-h-[36px] shrink-0 !px-3 !py-1.5 text-xs"
+            >
+              {codeCopyState === 'copied' ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
+              <span>{codeCopyState === 'copied' ? 'Copied' : 'Copy Code'}</span>
+            </button>
+          </div>
+        )}
+
+        {codeCopyState === 'failed' && (
+          <p role="status" className="text-xs text-sakura-300">
+            Could not copy code automatically. Select the room code above manually.
+          </p>
+        )}
+
+        <div className="flex flex-wrap gap-2">
+          {nativeShareSupported && (
+            <button
+              type="button"
+              onClick={shareFromPanel}
+              data-roompanel-action="native-share"
+              className="btn-ghost min-h-[44px] flex-1 !px-3 !py-2 text-xs"
+            >
+              <Share2 size={14} className="text-sakura-300" />
+              <span>Share via Apps</span>
+            </button>
+          )}
+          {p.onOpenInvite && (
+            <button
+              type="button"
+              onClick={p.onOpenInvite}
+              data-roompanel-action="open-invite-modal"
+              className="btn-ghost min-h-[44px] flex-1 !px-3 !py-2 text-xs"
+            >
+              <QrCode size={14} className="text-lantern-300" />
+              <span>Show QR Code</span>
+            </button>
+          )}
+        </div>
+
+        <p className="text-xs text-paper/55">
+          Up to {p.maxParticipants} people{expiry ? ` · ${expiry.label.toLowerCase()}` : ''}
+          {p.demo ? ' · demo links only work in this browser' : ''}
+        </p>
       </section>
       <section>
         <h3 className="font-bold">In the room ({p.peers.length})</h3>
